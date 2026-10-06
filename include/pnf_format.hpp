@@ -38,6 +38,9 @@ struct PNFMetadata {
     std::vector<std::string> seq_ids;
     std::vector<std::string> feature_labels;
     std::string het_mode;      ///< Empty for numeric caches; set for VCF-derived caches
+    uint64_t source_size   = 0;   ///< Size of the source when converted
+    int64_t  source_mtime  = 0;   ///< Source mtime tick count when converted
+    bool     source_stamped = false; ///< false for caches written before stamping
     uint64_t data_offset = 0;  ///< Byte offset to binary section
 
     uint64_t get_data_size() const {

@@ -189,6 +189,64 @@ inline std::unordered_set<char> load_datatype_chars(
 }
 
 // ---------------------------------------------------------------------------
+// Source staleness stamp
+//
+// A cache entry records the size and modification time of the input it was
+// built from, and is reused only while both still match. Comparing the source
+// *path* alone -- as every reuse check used to -- cannot notice that the file at
+// that path was replaced. That breaks a realistic workflow: train on alignments
+// holding the training species, overwrite each file in place with the same
+// filenames and positions but the held-out species, then evaluate. Every cache
+// entry still matched by path, so the second run silently re-scored the first
+// run's species.
+//
+// mtime is read as the implementation's own tick count. It is not portable
+// between platforms, which does not matter: a cache is local to the machine that
+// built it, and a stamp that fails to parse or compare simply counts as stale.
+// ---------------------------------------------------------------------------
+
+struct SourceStamp {
+    uint64_t size  = 0;
+    int64_t  mtime = 0;
+    bool     known = false;   ///< false when the source could not be examined
+
+    bool matches(const SourceStamp& other) const {
+        return known && other.known && size == other.size && mtime == other.mtime;
+    }
+};
+
+inline SourceStamp stamp_of(const fs::path& src)
+{
+    SourceStamp st;
+    std::error_code ec;
+    auto sz = fs::file_size(src, ec);
+    if (ec) return st;
+    auto mt = fs::last_write_time(src, ec);
+    if (ec) return st;
+    st.size  = static_cast<uint64_t>(sz);
+    st.mtime = static_cast<int64_t>(mt.time_since_epoch().count());
+    st.known = true;
+    return st;
+}
+
+/// Parse a stamp previously written into a cache header. An unset or malformed
+/// value yields `known == false`, so pre-stamp caches read as stale and are
+/// re-converted once rather than being trusted indefinitely.
+inline SourceStamp parse_stamp(const std::string& size_str, const std::string& mtime_str)
+{
+    SourceStamp st;
+    if (size_str.empty() || mtime_str.empty()) return st;
+    try {
+        st.size  = static_cast<uint64_t>(std::stoull(size_str));
+        st.mtime = static_cast<int64_t>(std::stoll(mtime_str));
+        st.known = true;
+    } catch (...) {
+        st.known = false;
+    }
+    return st;
+}
+
+// ---------------------------------------------------------------------------
 // Hypothesis / response file
 //
 // One entry per line: "<sample name><TAB or space><label>", where label is -1,

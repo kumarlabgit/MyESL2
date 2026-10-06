@@ -4,6 +4,7 @@
  */
 
 #include "fasta_parser.hpp"
+#include "pipeline_utils.hpp"
 #include <fstream>
 #include <sstream>
 #include <algorithm>
@@ -99,6 +100,12 @@ void fasta_to_pff(
     metadata.orientation = orientation;
     metadata.datatype = datatype;
     metadata.source_path = std::filesystem::absolute(input_fasta).string();
+    {
+        auto st = pipeline_utils::stamp_of(input_fasta);
+        metadata.source_size    = st.size;
+        metadata.source_mtime   = st.mtime;
+        metadata.source_stamped = st.known;
+    }
 
     for (const auto& seq : sequences) {
         metadata.seq_ids.push_back(seq.id);
@@ -123,6 +130,10 @@ void fasta_to_pff(
     metadata_stream << "ORIENTATION=" << pff::to_string(metadata.orientation) << '\n';
     metadata_stream << "DATATYPE=" << metadata.datatype << '\n';
     metadata_stream << "SOURCE_PATH=" << metadata.source_path << '\n';
+    // Size and mtime of the input, so a file replaced in place at the same path
+    // is detected as stale rather than silently reused.
+    metadata_stream << "SOURCE_SIZE=" << metadata.source_size << '\n';
+    metadata_stream << "SOURCE_MTIME=" << metadata.source_mtime << '\n';
     metadata_stream << "END_METADATA\n";
 
     std::string metadata_str = metadata_stream.str();
@@ -194,6 +205,7 @@ pff::PFFMetadata read_pff_metadata(const std::filesystem::path& pff_path) {
 
     pff::PFFMetadata metadata;
     std::string line;
+    std::string src_size_str, src_mtime_str;
 
     while (std::getline(file, line)) {
         if (line == "END_METADATA") {
@@ -231,7 +243,18 @@ pff::PFFMetadata read_pff_metadata(const std::filesystem::path& pff_path) {
             metadata.datatype = value;
         } else if (key == "SOURCE_PATH") {
             metadata.source_path = value;
+        } else if (key == "SOURCE_SIZE") {
+            src_size_str = value;
+        } else if (key == "SOURCE_MTIME") {
+            src_mtime_str = value;
         }
+    }
+
+    {
+        auto st = pipeline_utils::parse_stamp(src_size_str, src_mtime_str);
+        metadata.source_size    = st.size;
+        metadata.source_mtime   = st.mtime;
+        metadata.source_stamped = st.known;
     }
 
     metadata.validate();

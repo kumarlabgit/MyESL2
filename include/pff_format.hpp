@@ -146,6 +146,9 @@ struct PFFMetadata {
     Orientation orientation;           ///< Data layout orientation
     std::string datatype = "universal"; ///< Character validation class
     std::string source_path;           ///< Absolute path of the original FASTA file
+    uint64_t    source_size  = 0;      ///< Size of the source when converted
+    int64_t     source_mtime = 0;      ///< Source mtime tick count when converted
+    bool        source_stamped = false;///< false for caches written before stamping
 
     /**
      * @brief Validate metadata consistency

@@ -197,8 +197,13 @@ std::vector<fs::path> preprocess(const PreprocessOptions& opts)
             if (fs::exists(vnf_path)) {
                 try {
                     auto meta = numeric::read_pnf_metadata(vnf_path);
+                    // Reuse only while the cache still describes the file on disk:
+                    // path equality alone cannot see a file replaced in place.
+                    pipeline_utils::SourceStamp cached{meta.source_size, meta.source_mtime,
+                                                      meta.source_stamped};
+                    const bool fresh = cached.matches(pipeline_utils::stamp_of(vcf_path));
                     if (meta.source_path == fs::absolute(vcf_path).string()) {
-                        if (meta.het_mode == resolved.het_mode)
+                        if (meta.het_mode == resolved.het_mode && fresh)
                             { ++skipped_done; continue; }
                         ++skipped_mismatch;
                     }
@@ -245,8 +250,15 @@ std::vector<fs::path> preprocess(const PreprocessOptions& opts)
             if (fs::exists(pnf_path)) {
                 try {
                     auto meta = numeric::read_pnf_metadata(pnf_path);
-                    if (meta.source_path == fs::absolute(tab_path).string())
-                        { ++skipped_done; continue; }
+                    // Reuse only while the cache still describes the file on disk:
+                    // path equality alone cannot see a file replaced in place.
+                    pipeline_utils::SourceStamp cached{meta.source_size, meta.source_mtime,
+                                                      meta.source_stamped};
+                    const bool fresh = cached.matches(pipeline_utils::stamp_of(tab_path));
+                    if (meta.source_path == fs::absolute(tab_path).string()) {
+                        if (fresh) { ++skipped_done; continue; }
+                        ++skipped_mismatch;
+                    }
                 } catch (...) {}
             }
             convert_queue.push(tab_path);
@@ -288,9 +300,15 @@ std::vector<fs::path> preprocess(const PreprocessOptions& opts)
             if (fs::exists(pff_path)) {
                 try {
                     auto meta = fasta::read_pff_metadata(pff_path);
+                    // Reuse only while the cache still describes the file on disk:
+                    // path equality alone cannot see a file replaced in place.
+                    pipeline_utils::SourceStamp cached{meta.source_size, meta.source_mtime,
+                                                      meta.source_stamped};
+                    const bool fresh = cached.matches(pipeline_utils::stamp_of(fasta_path));
                     if (meta.orientation == resolved.orientation &&
                         meta.datatype    == resolved.datatype &&
-                        meta.source_path == fs::absolute(fasta_path).string())
+                        meta.source_path == fs::absolute(fasta_path).string() &&
+                        fresh)
                         { ++skipped_done; continue; }
                     ++skipped_mismatch;
                 } catch (...) {}
@@ -304,7 +322,7 @@ std::vector<fs::path> preprocess(const PreprocessOptions& opts)
         std::cout << "  To convert:            " << total_to_convert << "\n";
         std::cout << "  Skipped (done):        " << skipped_done << "\n";
         std::cout << "  Skipped (prior error): " << skipped_error << "\n";
-        std::cout << "  Re-converting (orientation mismatch): " << skipped_mismatch << "\n";
+        std::cout << "  Re-converting (stale or mismatched):   " << skipped_mismatch << "\n";
         std::cout << "  Worker threads:        " << resolved.num_threads << "\n\n";
 
         if (total_to_convert > 0) {

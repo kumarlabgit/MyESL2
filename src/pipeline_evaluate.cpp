@@ -140,6 +140,15 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
     std::vector<std::string> eval_gene_group_order; // first-appearance order of "stem[Gn]" keys
     int eval_max_group = -1;
     bool has_grouped_weights = false;
+    // Species the model could actually score: those present in at least one of
+    // its selected genes. A species in the list but in none of them receives no
+    // contribution, so its prediction is exactly the intercept -- indistinguishable
+    // from a genuine near-zero score, yet previously folded into the accuracy
+    // metrics as though it were a real prediction. Membership comes from each
+    // gene's seq_ids rather than from whether a contribution landed, because a
+    // species carrying the major allele at every selected position legitimately
+    // scores 0 and is still scoreable.
+    std::set<std::string> scoreable;
 
     // -------------------------------------------------------------------------
     // Numeric branch
@@ -366,8 +375,13 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
                     auto meta = numeric::read_pnf_metadata(pnf_path);
                     // A cache built under a different het_mode holds different
                     // dosages for the same labels, so it must not be reused.
+                    // Reuse only while the cache still describes the file on disk:
+                    // path equality alone cannot see a file replaced in place.
+                    pipeline_utils::SourceStamp cached{meta.source_size, meta.source_mtime,
+                                                      meta.source_stamped};
                     if (meta.source_path == fs::absolute(txt_path).string() &&
-                        (!is_vcf || meta.het_mode == vcf::het_mode_name(vopts.het_mode)))
+                        (!is_vcf || meta.het_mode == vcf::het_mode_name(vopts.het_mode)) &&
+                        cached.matches(pipeline_utils::stamp_of(txt_path)))
                         needs_convert = false;
                 } catch (...) {}
             }
@@ -420,6 +434,7 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
 
             for (auto& id : meta.seq_ids) {
                 species_sums.emplace(id, 0.0);
+                scoreable.insert(id);
                 eval_gene_scores[stem].emplace(id, 0.0);
             }
 
@@ -674,8 +689,18 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
                 fs::path pff_path = cache_dir / (fstem + ".pff");
                 std::vector<std::string> ids;
                 if (fs::exists(pff_path)) {
-                    try { ids = fasta::read_pff_metadata(pff_path).seq_ids; }
-                    catch (...) { ids.clear(); }
+                    try {
+                        auto meta = fasta::read_pff_metadata(pff_path);
+                        // Only trust the cache while it still describes the file on
+                        // disk. evaluate converts only the model's own genes, so
+                        // without this a replaced alignment that the model does not
+                        // reference would seed the universe with its previous
+                        // species and the output would mix two sample sets.
+                        pipeline_utils::SourceStamp cached{meta.source_size, meta.source_mtime,
+                                                          meta.source_stamped};
+                        if (cached.matches(pipeline_utils::stamp_of(p)))
+                            ids = meta.seq_ids;
+                    } catch (...) { ids.clear(); }
                 }
                 if (ids.empty()) ids = read_fasta_seq_ids_only(p);
                 for (auto& id : ids) species_sums.emplace(id, 0.0);
@@ -713,8 +738,13 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
                 if (fs::exists(pff_path)) {
                     try {
                         auto meta = fasta::read_pff_metadata(pff_path);
+                        // Reuse only while the cache still describes the file on
+                        // disk: path equality alone cannot see a replacement.
+                        pipeline_utils::SourceStamp cached{meta.source_size, meta.source_mtime,
+                                                          meta.source_stamped};
                         if (meta.datatype == datatype &&
-                            meta.source_path == fs::absolute(fasta_path).string())
+                            meta.source_path == fs::absolute(fasta_path).string() &&
+                            cached.matches(pipeline_utils::stamp_of(fasta_path)))
                             needs_convert = false;
                     } catch (...) {}
                 }
@@ -808,6 +838,7 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
 
             for (auto& id : meta.seq_ids) {
                 species_sums.emplace(id, 0.0);
+                scoreable.insert(id);
                 eval_gene_scores[stem].emplace(id, 0.0);
             }
 
@@ -856,6 +887,7 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
 
             for (auto& id : meta.seq_ids) {
                 species_sums.emplace(id, 0.0);
+                scoreable.insert(id);
                 eval_gene_scores[me.stem].emplace(id, 0.0);
             }
 
@@ -910,6 +942,7 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
 
             for (auto& id : meta.seq_ids) {
                 species_sums.emplace(id, 0.0);
+                scoreable.insert(id);
                 eval_gene_scores[stem].emplace(id, 0.0);
             }
 
@@ -1129,11 +1162,16 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
     // -------------------------------------------------------------------------
     if (!true_values.empty()) {
         int tp = 0, tn = 0, fp = 0, fn = 0, unmatched = 0;
+        std::vector<std::string> excluded;   // labelled, but the model cannot score them
         std::vector<std::pair<double,int>> score_label;  // (prediction, 1=pos / 0=neg)
         score_label.reserve(true_values.size());
         for (auto& [species, truth] : true_values) {
             auto it = species_sums.find(species);
             if (it == species_sums.end()) { ++unmatched; continue; }
+            // Absent from every gene the model selected, so its prediction is just
+            // the intercept. Counting that as a prediction silently biases every
+            // metric toward whichever class the intercept's sign implies.
+            if (!scoreable.count(species)) { excluded.push_back(species); continue; }
             double pred = intercept_val + it->second;
             bool pred_pos = pred > 0.0;
             bool true_pos = truth > 0.0;
@@ -1178,6 +1216,20 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
 
         std::cout << std::fixed << std::setprecision(4);
         std::cout << "\n--- Classification metrics (threshold = 0) ---\n";
+        if (!excluded.empty()) {
+            // Printed inside the metrics block, before the numbers, because these
+            // species silently changed what the numbers mean.
+            std::cout << "  NOTE: " << excluded.size() << " of "
+                      << (excluded.size() + static_cast<size_t>(tp + tn + fp + fn))
+                      << " labelled species are absent from every gene this model\n"
+                      << "        selected, so they score as the intercept alone and are\n"
+                      << "        EXCLUDED from the metrics below:\n";
+            const size_t shown = std::min<size_t>(excluded.size(), 5);
+            for (size_t i = 0; i < shown; ++i)
+                std::cout << "          " << excluded[i] << "\n";
+            if (excluded.size() > shown)
+                std::cout << "          ... and " << (excluded.size() - shown) << " more\n";
+        }
         std::cout << "  TP=" << tp << "  TN=" << tn
                   << "  FP=" << fp << "  FN=" << fn << "\n";
         std::cout << "  True positive rate (sensitivity): " << tpr << "\n";

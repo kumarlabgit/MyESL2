@@ -1,4 +1,5 @@
 #include "numeric_parser.hpp"
+#include "pipeline_utils.hpp"
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -58,6 +59,13 @@ void write_pnf(
     std::string metadata;
     metadata += "VERSION=1\n";
     metadata += "source_path=" + source_path + "\n";
+    // Size and mtime of the input, so a file replaced in place at the same path
+    // is detected as stale rather than silently reused.
+    {
+        auto st = pipeline_utils::stamp_of(source_path);
+        metadata += "source_size=" + std::to_string(st.size) + "\n";
+        metadata += "source_mtime=" + std::to_string(st.mtime) + "\n";
+    }
     metadata += "num_sequences=" + std::to_string(num_sequences) + "\n";
     metadata += "num_features=" + std::to_string(num_features) + "\n";
     metadata += "seq_ids=" + join_semicolons(seq_ids) + "\n";
@@ -191,6 +199,7 @@ pnf::PNFMetadata read_pnf_metadata(const std::filesystem::path& pnf_path) {
 
     pnf::PNFMetadata meta;
     std::string line;
+    std::string src_size_str, src_mtime_str;
     uint64_t bytes_read = 0;
 
     while (std::getline(in, line)) {
@@ -210,6 +219,10 @@ pnf::PNFMetadata read_pnf_metadata(const std::filesystem::path& pnf_path) {
 
         if (key == "source_path") {
             meta.source_path = value;
+        } else if (key == "source_size") {
+            src_size_str = value;
+        } else if (key == "source_mtime") {
+            src_mtime_str = value;
         } else if (key == "num_sequences") {
             meta.num_sequences = static_cast<uint32_t>(std::stoul(value));
         } else if (key == "num_features") {
@@ -226,6 +239,13 @@ pnf::PNFMetadata read_pnf_metadata(const std::filesystem::path& pnf_path) {
 
     if (meta.data_offset == 0)
         throw std::runtime_error("END_METADATA not found in: " + pnf_path.string());
+
+    {
+        auto st = pipeline_utils::parse_stamp(src_size_str, src_mtime_str);
+        meta.source_size    = st.size;
+        meta.source_mtime   = st.mtime;
+        meta.source_stamped = st.known;
+    }
 
     // See the matching check in read_pff_metadata: a short payload means the
     // conversion was interrupted, and silently reusing it corrupts the matrix.
