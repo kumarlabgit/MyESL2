@@ -76,8 +76,12 @@ static void write_sps_spp_file(
     const std::vector<double>& responses)  // 0 if unlabelled
 {
     auto expit = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
+    // A NaN prediction means the model could not score that species. Such rows
+    // report N/A and are kept out of the normalisation scan, so one unscoreable
+    // species cannot rescale every other species' SPP.
     double max_ep_pos = 0.5, min_ep_neg = 0.5;
     for (size_t i = 0; i < seq_ids.size(); ++i) {
+        if (std::isnan(preds[i])) continue;
         double ep = expit(preds[i]);
         if (responses[i] > 0.0 && ep > max_ep_pos) max_ep_pos = ep;
         if (responses[i] < 0.0 && ep < min_ep_neg) min_ep_neg = ep;
@@ -87,6 +91,10 @@ static void write_sps_spp_file(
     pipeline_utils::AtomicOut sf(out_path);
     sf << std::fixed << std::setprecision(6) << "SeqID\tResponse\tSPS\tSPP\tSCP\n";
     for (size_t i = 0; i < seq_ids.size(); ++i) {
+        if (std::isnan(preds[i])) {
+            sf << seq_ids[i] << '\t' << responses[i] << "\tN/A\tN/A\tN/A\n";
+            continue;
+        }
         double ep  = expit(preds[i]);
         double spp = responses[i] > 0.0 ? (ep - 0.5) / norm_pos
                    : responses[i] < 0.0 ? (0.5 - ep) / norm_neg
@@ -984,6 +992,21 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
         for (auto& e : pipeline_utils::read_hypothesis_file(hyp_path))
             true_values[e.name] = e.value;
         std::cout << "Hypothesis: " << true_values.size() << " labelled species\n";
+
+        // With a response file supplied, the caller has named the species they
+        // asked about; everything else in the alignments is noise in the output.
+        // Dropping them here covers every prediction file at once, since all of
+        // the writers below iterate species_sums.
+        size_t dropped = 0;
+        for (auto it = species_sums.begin(); it != species_sums.end(); ) {
+            if (true_values.count(it->first)) { ++it; continue; }
+            it = species_sums.erase(it);
+            ++dropped;
+        }
+        if (dropped > 0)
+            std::cout << "Restricted output to the response file: " << dropped
+                      << " unlabelled species dropped, " << species_sums.size()
+                      << " retained\n";
     }
 
     // -------------------------------------------------------------------------
@@ -1001,8 +1024,11 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
         else
             out << "SequenceID\tPredictedValue\n";
         for (auto& [species, sum] : species_sums) {
-            double pred = intercept_val + sum;
-            out << species << '\t' << pred;
+            out << species << '\t';
+            // A species the model cannot score has no prediction -- reporting the
+            // bare intercept here reads as a real near-zero score.
+            if (scoreable.count(species)) out << (intercept_val + sum);
+            else                          out << "N/A";
             auto it = true_values.find(species);
             if (it != true_values.end())
                 out << '\t' << it->second;
@@ -1126,7 +1152,11 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
             std::vector<double> sps_preds, sps_resps;
             for (auto& [sp, sum] : species_sums) {
                 sps_ids.push_back(sp);
-                sps_preds.push_back(intercept_val + sum);
+                // NaN marks "no prediction"; write_sps_spp_file renders it as N/A
+                // and leaves it out of the SPP normalisation scan.
+                sps_preds.push_back(scoreable.count(sp)
+                                    ? intercept_val + sum
+                                    : std::numeric_limits<double>::quiet_NaN());
                 auto tv = true_values.find(sp);
                 sps_resps.push_back(tv != true_values.end() ? tv->second : 0.0);
             }
