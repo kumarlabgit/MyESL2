@@ -189,6 +189,79 @@ inline std::unordered_set<char> load_datatype_chars(
 }
 
 // ---------------------------------------------------------------------------
+// Hypothesis / response file
+//
+// One entry per line: "<sample name><TAB or space><label>", where label is -1,
+// 0, or 1. Entries labelled 0 are dropped -- a 0 marks a sample deliberately
+// left unlabelled, not an error.
+//
+// Shared so that train and evaluate report the same diagnostics for the same
+// file. They previously parsed it independently, and evaluate's copy called
+// std::stod unguarded: a stray header line surfaced as the library's own
+// "stod" / "invalid stod argument" with no file, no line number, and no hint
+// that the response file was at fault.
+// ---------------------------------------------------------------------------
+
+struct HypothesisEntry {
+    std::string name;
+    double      value = 0.0;
+};
+
+inline std::vector<HypothesisEntry> read_hypothesis_file(const fs::path& path)
+{
+    std::ifstream f(path);
+    if (!f)
+        throw std::runtime_error("Cannot open hypothesis file: " + path.string());
+
+    std::vector<HypothesisEntry> out;
+    std::string line;
+    int line_num = 0;
+    int bad_lines = 0;
+    while (std::getline(f, line)) {
+        ++line_num;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        auto delim = line.find('\t');
+        if (delim == std::string::npos) delim = line.find(' ');
+        if (delim == std::string::npos) {
+            std::cerr << "Warning: hypothesis file line " << line_num
+                      << " has no delimiter, skipping: \"" << line << "\"\n";
+            ++bad_lines;
+            continue;
+        }
+        std::string val_str = line.substr(delim + 1);
+        // Trim leading whitespace from value (handles multiple spaces/tabs)
+        while (!val_str.empty() && (val_str.front() == ' ' || val_str.front() == '\t'))
+            val_str.erase(val_str.begin());
+        double val;
+        try {
+            size_t pos;
+            val = std::stod(val_str, &pos);
+            // Check for trailing non-whitespace after the number
+            while (pos < val_str.size() && (val_str[pos] == ' ' || val_str[pos] == '\t')) ++pos;
+            if (pos != val_str.size())
+                throw std::invalid_argument("trailing characters");
+        } catch (const std::exception&) {
+            throw std::runtime_error("Hypothesis file " + path.string()
+                + " line " + std::to_string(line_num)
+                + ": invalid label value \"" + val_str + "\""
+                + " (expected -1, 0, or 1)");
+        }
+        if (val != -1.0 && val != 0.0 && val != 1.0)
+            throw std::runtime_error("Hypothesis file " + path.string()
+                + " line " + std::to_string(line_num)
+                + ": label must be -1, 0, or 1 (got " + val_str + ")");
+        if (val == 0.0) continue;
+        out.push_back({line.substr(0, delim), val});
+    }
+    if (out.empty() && bad_lines > 0)
+        throw std::runtime_error("Hypothesis file " + path.string()
+            + " has no valid entries (all " + std::to_string(bad_lines)
+            + " non-empty lines were malformed)");
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // Content fingerprints (FNV-1a, 64-bit)
 //
 // Used by run_manifest to decide whether a resumed run is continuing the same

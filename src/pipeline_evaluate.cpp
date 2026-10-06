@@ -948,19 +948,8 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
     // -------------------------------------------------------------------------
     std::map<std::string, double> true_values;
     if (!hyp_path.empty()) {
-        std::ifstream hf(hyp_path);
-        if (!hf) throw std::runtime_error("Cannot open hypothesis file: " + hyp_path.string());
-        std::string line;
-        while (std::getline(hf, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) continue;
-            auto delim = line.find('\t');
-            if (delim == std::string::npos) delim = line.find(' ');
-            if (delim == std::string::npos) continue;
-            double val = std::stod(line.substr(delim + 1));
-            if (val == 0.0) continue;
-            true_values[line.substr(0, delim)] = val;
-        }
+        for (auto& e : pipeline_utils::read_hypothesis_file(hyp_path))
+            true_values[e.name] = e.value;
         std::cout << "Hypothesis: " << true_values.size() << " labelled species\n";
     }
 

@@ -61,54 +61,10 @@ EncodeResult encode(const EncodeOptions& opts)
     std::vector<std::string> hyp_seq_names;
     std::vector<float> hyp_values;
     {
-        std::ifstream hyp_file(opts.hyp_path);
-        if (!hyp_file)
-            throw std::runtime_error("Cannot open hypothesis file: " + opts.hyp_path.string());
-        std::string line;
-        int line_num = 0;
-        int bad_lines = 0;
-        while (std::getline(hyp_file, line)) {
-            ++line_num;
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) continue;
-            auto delim = line.find('\t');
-            if (delim == std::string::npos) delim = line.find(' ');
-            if (delim == std::string::npos) {
-                std::cerr << "Warning: hypothesis file line " << line_num
-                          << " has no delimiter, skipping: \"" << line << "\"\n";
-                ++bad_lines;
-                continue;
-            }
-            std::string val_str = line.substr(delim + 1);
-            // Trim leading whitespace from value (handles multiple spaces/tabs)
-            while (!val_str.empty() && (val_str.front() == ' ' || val_str.front() == '\t'))
-                val_str.erase(val_str.begin());
-            double val;
-            try {
-                size_t pos;
-                val = std::stod(val_str, &pos);
-                // Check for trailing non-whitespace after the number
-                while (pos < val_str.size() && (val_str[pos] == ' ' || val_str[pos] == '\t')) ++pos;
-                if (pos != val_str.size())
-                    throw std::invalid_argument("trailing characters");
-            } catch (const std::exception&) {
-                throw std::runtime_error("Hypothesis file " + opts.hyp_path.string()
-                    + " line " + std::to_string(line_num)
-                    + ": invalid label value \"" + val_str + "\""
-                    + " (expected -1, 0, or 1)");
-            }
-            if (val != -1.0 && val != 0.0 && val != 1.0)
-                throw std::runtime_error("Hypothesis file " + opts.hyp_path.string()
-                    + " line " + std::to_string(line_num)
-                    + ": label must be -1, 0, or 1 (got " + val_str + ")");
-            if (val == 0.0) continue;
-            hyp_seq_names.push_back(line.substr(0, delim));
-            hyp_values.push_back(static_cast<float>(val));
+        for (auto& e : pipeline_utils::read_hypothesis_file(opts.hyp_path)) {
+            hyp_seq_names.push_back(e.name);
+            hyp_values.push_back(static_cast<float>(e.value));
         }
-        if (hyp_seq_names.empty() && bad_lines > 0)
-            throw std::runtime_error("Hypothesis file " + opts.hyp_path.string()
-                + " has no valid entries (all " + std::to_string(bad_lines)
-                + " non-empty lines were malformed)");
     }
     std::cout << "Hypothesis sequences (non-zero): " << hyp_seq_names.size() << "\n";
 
@@ -1306,52 +1262,10 @@ std::map<std::string, uint64_t> encode_sizes(const EncodeOptions& opts)
     std::vector<std::string> hyp_seq_names;
     std::vector<float> hyp_values;
     {
-        std::ifstream hyp_file(opts.hyp_path);
-        if (!hyp_file)
-            throw std::runtime_error("Cannot open hypothesis file: " + opts.hyp_path.string());
-        std::string line;
-        int line_num = 0;
-        int bad_lines = 0;
-        while (std::getline(hyp_file, line)) {
-            ++line_num;
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) continue;
-            auto delim = line.find('\t');
-            if (delim == std::string::npos) delim = line.find(' ');
-            if (delim == std::string::npos) {
-                std::cerr << "Warning: hypothesis file line " << line_num
-                          << " has no delimiter, skipping: \"" << line << "\"\n";
-                ++bad_lines;
-                continue;
-            }
-            std::string val_str = line.substr(delim + 1);
-            while (!val_str.empty() && (val_str.front() == ' ' || val_str.front() == '\t'))
-                val_str.erase(val_str.begin());
-            double val;
-            try {
-                size_t pos;
-                val = std::stod(val_str, &pos);
-                while (pos < val_str.size() && (val_str[pos] == ' ' || val_str[pos] == '\t')) ++pos;
-                if (pos != val_str.size())
-                    throw std::invalid_argument("trailing characters");
-            } catch (const std::exception&) {
-                throw std::runtime_error("Hypothesis file " + opts.hyp_path.string()
-                    + " line " + std::to_string(line_num)
-                    + ": invalid label value \"" + val_str + "\""
-                    + " (expected -1, 0, or 1)");
-            }
-            if (val != -1.0 && val != 0.0 && val != 1.0)
-                throw std::runtime_error("Hypothesis file " + opts.hyp_path.string()
-                    + " line " + std::to_string(line_num)
-                    + ": label must be -1, 0, or 1 (got " + val_str + ")");
-            if (val == 0.0) continue;
-            hyp_seq_names.push_back(line.substr(0, delim));
-            hyp_values.push_back(static_cast<float>(val));
+        for (auto& e : pipeline_utils::read_hypothesis_file(opts.hyp_path)) {
+            hyp_seq_names.push_back(e.name);
+            hyp_values.push_back(static_cast<float>(e.value));
         }
-        if (hyp_seq_names.empty() && bad_lines > 0)
-            throw std::runtime_error("Hypothesis file " + opts.hyp_path.string()
-                + " has no valid entries (all " + std::to_string(bad_lines)
-                + " non-empty lines were malformed)");
     }
 
     if (hyp_seq_names.size() < 2)
