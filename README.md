@@ -163,13 +163,15 @@ Statistics are computed in `double` for numerical stability and applied after cl
 
 | Flag | Description |
 |------|-------------|
-| `--method <name>` | Regression method (omit to skip regression and only encode) |
+| `--method <name>` | Regression method (default: `sg_lasso_logisticr`). Pass `none` to skip regression and only encode |
 | `--lambda <l1> <l2>` | Single lambda pair: `l1` = site sparsity, `l2` = group sparsity (default: 0.1 0.1) |
 | `--lambda-grid <min,max,step> <min,max,step>` | Run Cartesian product of lambda pairs (e.g., `0.1,0.9,0.1 0.0001,0.001,0.0001`) |
 | `--lambda-file <path>` | File of lambda pairs, one `l1 l2` per line |
 | `--use-logspace` | Replace each `--lambda-grid` linear sweep with a log-spaced grid: `λ_i = vmin × (vmax_eff / vmin)^(i/(N-1))`, where `vmax_eff` is the largest sweep value strictly `< vmax` and `< 1`. Applies only to `--lambda-grid` (not `--lambda` or `--lambda-file`). |
 | `--no-evaluate` | Skip the automatic post-training evaluation. By default each fitted model is scored against the training data, writing `eval.txt`, `eval_SPS_SPP.txt`, and `eval_gene_predictions.txt` into every `lambda_N/`. Implicitly skipped when `--method none` leaves no model to score |
-| `--nfolds N` | K-fold cross-validation (N ≥ 2) |
+| `--nfolds N` | K-fold cross-validation (N ≥ 2). Folds are assigned per distinct sample, so copies created by `--class-bal up` always share a fold |
+| `--cv-seed N` | With `--nfolds`: shuffle samples with `std::mt19937(N)` before assigning folds round-robin (default `-1`: unshuffled, in response-file order). The shuffle is not stratified, and the same seed is not guaranteed to produce the same folds on a different platform — use `--cv-assignments` when folds must be reproducible across machines |
+| `--cv-assignments <file>` | With `--nfolds`: read fold assignments from a TSV of sample name and fold. A header naming `SequenceID` and `Fold` columns is detected automatically; otherwise the file is read as two columns. A previous run's `lambda_N/cv_predictions.txt` can be passed directly to reuse its folds. Every sample must be listed, folds must lie in `0`…`N-1`, and the file overrides `--cv-seed` |
 | `--precision fp32\|fp64` | Solver precision (default: `fp32`); `fp64` doubles memory but may improve numerical stability |
 | `--max-mem <bytes>` | Abort if estimated feature matrix exceeds this size (default: 8 GB) |
 | `--adaptive-sparsification` | On `max-mem` exceeded, automatically split encoding into smaller chunks |

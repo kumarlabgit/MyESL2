@@ -458,17 +458,42 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
             }
             std::cout << "CV assignments loaded from " << opts.cv_assignments_path
                       << " (" << N << " samples, " << opts.nfolds << " folds)\n";
-        } else if (opts.cv_seed >= 0) {
-            std::vector<uint32_t> perm(N);
-            std::iota(perm.begin(), perm.end(), 0u);
-            std::mt19937 rng(static_cast<uint32_t>(opts.cv_seed));
-            std::shuffle(perm.begin(), perm.end(), rng);
-            for (uint32_t i = 0; i < N; ++i)
-                xval_idxs(perm[i]) = static_cast<double>(i % opts.nfolds);
-            std::cout << "CV fold assignment: shuffled round-robin (seed=" << opts.cv_seed << ")\n";
         } else {
+            // Assign folds per distinct sample, not per row. --class-bal up appends
+            // copies of minority samples under the same name, and assigning by row
+            // split those copies across folds: a sample then sat in one fold's
+            // training set and in its held-out set at once, inflating CV accuracy.
+            // The file mode above was already immune, since it assigns by name.
+            //
+            // When every name is distinct -- every mode except up-sampling -- the
+            // distinct-sample order is the row order, so both branches below reduce
+            // exactly to the previous per-row assignment, seeded shuffle included.
+            std::vector<uint32_t> uidx(N);
+            std::unordered_map<std::string, uint32_t> first_seen;
+            uint32_t U = 0;
+            for (uint32_t i = 0; i < N; ++i) {
+                auto [it, inserted] = first_seen.emplace(enc.seq_names[i], U);
+                if (inserted) ++U;
+                uidx[i] = it->second;
+            }
+            std::vector<uint32_t> fold_of(U);
+            if (opts.cv_seed >= 0) {
+                std::vector<uint32_t> perm(U);
+                std::iota(perm.begin(), perm.end(), 0u);
+                std::mt19937 rng(static_cast<uint32_t>(opts.cv_seed));
+                std::shuffle(perm.begin(), perm.end(), rng);
+                for (uint32_t k = 0; k < U; ++k)
+                    fold_of[perm[k]] = k % static_cast<uint32_t>(opts.nfolds);
+                std::cout << "CV fold assignment: shuffled round-robin (seed=" << opts.cv_seed << ")\n";
+            } else {
+                for (uint32_t u = 0; u < U; ++u)
+                    fold_of[u] = u % static_cast<uint32_t>(opts.nfolds);
+            }
             for (uint32_t i = 0; i < N; ++i)
-                xval_idxs(i) = static_cast<double>(i % opts.nfolds);
+                xval_idxs(i) = static_cast<double>(fold_of[uidx[i]]);
+            if (U < N)
+                std::cout << "CV folds assigned per sample: " << (N - U)
+                          << " duplicated row(s) kept in the same fold as their original\n";
         }
     }
 

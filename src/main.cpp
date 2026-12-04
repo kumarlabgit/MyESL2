@@ -617,6 +617,11 @@ int run_train(int argc, char* argv[]) {
         throw std::runtime_error("--minor-column and --tiered-minor-col are mutually exclusive");
     if (train_opts.cv_scores && train_opts.nfolds == 0)
         throw std::runtime_error("--cv-scores requires --nfolds (there are no fold models to score)");
+    // Fold-selection flags do nothing without folds; refuse rather than silently
+    // ignore them, so a forgotten --nfolds is not mistaken for a CV run.
+    if (train_opts.nfolds == 0 && (train_opts.cv_seed >= 0 || !train_opts.cv_assignments_path.empty()))
+        throw std::runtime_error("--cv-seed / --cv-assignments require --nfolds "
+                                 "(they choose cross-validation folds)");
     if (train_opts.resume_skip_failed && !train_opts.resume)
         throw std::runtime_error("--resume-skip-failed requires --resume");
 
@@ -1057,6 +1062,11 @@ int run_drphylo(int argc, char* argv[]) {
         throw std::runtime_error("--minor-column and --tiered-minor-col are mutually exclusive");
     if (train_opts_base.cv_scores && train_opts_base.nfolds == 0)
         throw std::runtime_error("--cv-scores requires --nfolds (there are no fold models to score)");
+    // Fold-selection flags do nothing without folds; refuse rather than silently
+    // ignore them, so a forgotten --nfolds is not mistaken for a CV run.
+    if (train_opts_base.nfolds == 0 && (train_opts_base.cv_seed >= 0 || !train_opts_base.cv_assignments_path.empty()))
+        throw std::runtime_error("--cv-seed / --cv-assignments require --nfolds "
+                                 "(they choose cross-validation folds)");
     if (train_opts_base.params.count("disable_mc") && train_opts_base.params.at("disable_mc") == "1")
         enc_opts_base.disable_mc = true;
     if (!min_groups_set) train_opts_base.min_groups = 3;
@@ -1321,6 +1331,11 @@ int run_aim(int argc, char* argv[]) {
         throw std::runtime_error("--minor-column and --tiered-minor-col are mutually exclusive");
     if (train_opts_base.cv_scores && train_opts_base.nfolds == 0)
         throw std::runtime_error("--cv-scores requires --nfolds (there are no fold models to score)");
+    // Fold-selection flags do nothing without folds; refuse rather than silently
+    // ignore them, so a forgotten --nfolds is not mistaken for a CV run.
+    if (train_opts_base.nfolds == 0 && (train_opts_base.cv_seed >= 0 || !train_opts_base.cv_assignments_path.empty()))
+        throw std::runtime_error("--cv-seed / --cv-assignments require --nfolds "
+                                 "(they choose cross-validation folds)");
     if (train_opts_base.params.count("disable_mc") && train_opts_base.params.at("disable_mc") == "1")
         enc_opts_base.disable_mc = true;
     if (!has_lambda) { train_opts_base.lambda_grid_specs[0]="0.1,0.9,0.1"; train_opts_base.lambda_grid_specs[1]="0.0001,0.0002,0.0001"; train_opts_base.lambda_grid_set=true; }
