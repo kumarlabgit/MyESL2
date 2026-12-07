@@ -102,14 +102,17 @@ species_B   0.98  2.11  0.50
 
 ```
 myesl2 train <list.txt> <hypothesis.txt> <output_dir> [column|row] [options]
+myesl2 train <list.txt> <output_dir> --tree <tree.nwk> [column|row] [options]
 ```
+
+The second form takes its hypotheses from a phylogenetic tree; see [Training from a tree](#training-from-a-tree).
 
 **Required arguments:**
 
 | Argument | Description |
 |----------|-------------|
 | `list.txt` | File listing paths to alignment or numeric data files |
-| `hypothesis.txt` | Sample labels (non-zero values only) |
+| `hypothesis.txt` | Sample labels (non-zero values only). Omitted with `--tree` |
 | `output_dir` | Output directory (created if it does not exist) |
 
 **Optional orientation (FASTA only):**
@@ -118,6 +121,19 @@ myesl2 train <list.txt> <hypothesis.txt> <output_dir> [column|row] [options]
 |-------|-------------|
 | `column` | Column-major PFF storage — efficient for position-wise analysis (default) |
 | `row` | Row-major PFF storage — efficient for sequence-wise analysis |
+
+#### Training from a tree
+
+With `--tree`, each selected clade becomes a hypothesis of its own: the species in the clade are labelled `1` and the species it is contrasted with `-1`. The labels are written to `output_dir/<clade>/hypothesis.txt`, and the models are trained into `output_dir/<clade>/`. The results are the same as running `train` on that `hypothesis.txt` by itself with the same flags.
+
+| Flag | Description |
+|------|-------------|
+| `--tree <tree.nwk>` | Newick tree file (activates tree mode) |
+| `--clade-list <file>` | Clades to train, one tree node name per line |
+| `--gen-clade-list <lower,upper>` | Also train every unnamed internal node with a leaf count in this range, e.g., `3,10`. At least one of `--clade-list` and `--gen-clade-list` is required |
+| `--class-bal <mode>` | Also decides which species each clade is contrasted with, exactly as in `drphylo`. `phylo` (the default), `phylo_1`, and `phylo_2` sample them from the tree and apply no further balancing. `up`, `down`, and `weighted` use every other species in the tree, then balance the classes as usual |
+
+`--resume` skips the clades that already finished. `--write-features` and `--write-features-transposed` cannot be combined with `--tree`. For predictions averaged across the lambda grid and a ranking of clades by HSS, use [`drphylo`](#drphylo--per-clade-analysis).
 
 #### Data options
 
@@ -746,6 +762,13 @@ myesl2 train Fungi_data/aln.txt Fungi_data/A_B_Hyp.txt results/ \
 ```bash
 myesl2 train Fungi_data/aln.txt Fungi_data/A_B_Hyp.txt results/ \
     --write-features features.csv
+```
+
+### Train one model per clade of a tree
+```bash
+myesl2 train Fungi_data/aln_200_linux.txt results/ \
+    --tree Fungi_data/Fungi_T1_with_ID.nwk \
+    --clade-list Fungi_data/clade_multiple.txt
 ```
 
 ### Evaluate on training data

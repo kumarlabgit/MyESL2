@@ -36,7 +36,8 @@ TaskSpec spec_for(const std::string& task_type) {
     TaskSpec s;
 
     if (task_type == "train") {
-        s.positionals = {"list_path", "hypothesis_path", "output_dir"};
+        // train has two positional layouts (direct/tree). Handled specially below.
+        s.positionals = {};
         s.bool_flags = {"dlt", "prune-skipped-lambda", "use-logspace", "cv-scores",
                         "resume", "resume-force", "resume-skip-failed",
                         "drop-major-allele", "minor-column", "tiered-minor-col",
@@ -46,7 +47,7 @@ TaskSpec spec_for(const std::string& task_type) {
         s.multivalue_flags = {"lambda", "lambda-grid", "adaptive-lambda-grid"};
         s.allowed = {
             "list_path", "hypothesis_path", "output_dir", "orientation",
-            "cache-dir", "min-minor", "dlt", "datatype", "threads",
+            "tree", "clade-list", "gen-clade-list", "cache-dir", "min-minor", "dlt", "datatype", "threads",
             "prune-skipped-lambda", "method", "precision",
             "lambda", "lambda-file", "lambda-grid", "use-logspace", "param",
             "nfolds", "cv-seed", "cv-assignments", "cv-scores", "min-groups",
@@ -328,25 +329,27 @@ int run_taskfile(int argc, char* argv[]) {
                 emitted_positionals.insert(pname);
             }
         }
-    } else if (task_type == "drphylo") {
+    } else if (task_type == "train" || task_type == "drphylo") {
         // Detect tree mode by presence of `tree` in YAML or CLI.
         const std::vector<std::string>* list_v = resolved("list_path");
         const std::vector<std::string>* tree_v = resolved("tree");
         const std::vector<std::string>* hyp_v  = resolved("hypothesis_path");
         const std::vector<std::string>* out_v  = resolved("output_dir");
 
-        if (!list_v) throw std::runtime_error("drphylo: missing required key 'list_path'");
-        if (!out_v)  throw std::runtime_error("drphylo: missing required key 'output_dir'");
+        if (!list_v) throw std::runtime_error(task_type + ": missing required key 'list_path'");
+        if (!out_v)  throw std::runtime_error(task_type + ": missing required key 'output_dir'");
 
         tokens.push_back((*list_v)[0]); emitted_positionals.insert("list_path");
 
         if (tree_v) {
-            // Tree mode: drphylo <list> <output_dir> --tree <tree>
+            // Tree mode: <list> <output_dir> --tree <tree>
+            if (hyp_v && task_type == "train")
+                throw std::runtime_error("train: 'hypothesis_path' and 'tree' are mutually exclusive");
             tokens.push_back((*out_v)[0]); emitted_positionals.insert("output_dir");
         } else {
-            // Direct mode: drphylo <list> <hypothesis> <output_dir>
+            // Direct mode: <list> <hypothesis> <output_dir>
             if (!hyp_v)
-                throw std::runtime_error("drphylo: missing 'hypothesis_path' (or use 'tree' for tree mode)");
+                throw std::runtime_error(task_type + ": missing 'hypothesis_path' (or use 'tree' for tree mode)");
             tokens.push_back((*hyp_v)[0]); emitted_positionals.insert("hypothesis_path");
             tokens.push_back((*out_v)[0]); emitted_positionals.insert("output_dir");
         }

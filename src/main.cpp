@@ -89,12 +89,26 @@ void print_help_train(const char* prog_name) {
     const std::string p = prog_name;
     std::cout <<
         "TRAIN\n"
-        "  " + p + " train <list.txt> <hypothesis.txt> <output_dir> [column|row] [options]\n\n"
+        "  " + p + " train <list.txt> <hypothesis.txt> <output_dir> [column|row] [options]\n"
+        "  " + p + " train <list.txt> <output_dir> --tree <tree.nwk> [column|row] [options]\n\n"
         "  Positional:\n"
         "    list.txt        paths to FASTA/numeric input files (one per line)\n"
         "    hypothesis.txt  species labels (tab-delimited: name <TAB> value)\n"
         "    output_dir      directory for all output files\n"
         "    column|row      PFF orientation (default: column)\n\n"
+        "  Tree mode (one hypothesis per clade, instead of hypothesis.txt):\n"
+        "    --tree <tree.nwk>            Newick tree. Each selected clade becomes\n"
+        "                                 <output_dir>/<clade>/hypothesis.txt (clade +1, others\n"
+        "                                 -1) and is trained into that directory, with the same\n"
+        "                                 results as running train on that file by itself.\n"
+        "    --clade-list <file>          clades to train, one node name per line\n"
+        "    --gen-clade-list <lo,hi>     also train every unnamed node with lo..hi leaves;\n"
+        "                                 at least one of these two is required\n"
+        "    --class-bal phylo|phylo_1|phylo_2\n"
+        "                                 how each clade's -1 species are chosen (default: phylo,\n"
+        "                                 nearby species in about equal number). With\n"
+        "                                 up|down|weighted, every other species in the tree is\n"
+        "                                 used and the classes are balanced as usual.\n"
         "  Regression:\n"
         "    --method <name>              regression method (default: sg_lasso_logisticr;\n"
         "                                 use --method none to skip regression)\n"
@@ -458,33 +472,166 @@ fs::path eval_output_for(const fs::path& weights_path) {
     return weights_path.parent_path() / ("eval" + tag + ".txt");
 }
 
+/// True when a train run directory needs no further work: every planned model was
+/// solved or deliberately skipped, and every one of them has been scored. Scoring
+/// begins only after train() returns, so this also implies the run-level median
+/// files were written -- which a settled models.tsv alone does not, since a crash
+/// can land between the last model and the medians. Used by train's tree mode to
+/// skip whole clades on --resume.
+bool train_run_is_finished(const fs::path& run_dir) {
+    std::vector<model_log::Row> rows;
+    try { rows = model_log::read(run_dir / "models.tsv"); } catch (...) { return false; }
+    size_t scored = 0;
+    for (const auto& r : rows) {
+        if (r.status == model_log::Status::Skipped) continue;
+        if (r.status != model_log::Status::Complete || r.weights_path.empty()) return false;
+        const fs::path wp = run_dir / r.weights_path;
+        fs::path sps = eval_output_for(wp);
+        sps.replace_filename(sps.stem().string() + "_SPS_SPP.txt");
+        if (!fs::exists(wp) || !fs::exists(sps)) return false;
+        ++scored;
+    }
+    return scored > 0;
+}
+
+/// The whole train pipeline for one hypothesis: preprocess, encode, train, score.
+/// Both of run_train's modes go through here, so a clade taken from --tree is
+/// processed exactly as its hypothesis file would be on its own.
+static void train_hypothesis(const pipeline::PreprocessOptions& pre_opts,
+                             const pipeline::EncodeOptions&     enc_opts,
+                             const pipeline::TrainOptions&      train_opts,
+                             bool                               no_evaluate) {
+    pipeline::preprocess(pre_opts);
+
+    // Settings that determine which models a run produces. Checked BEFORE encode
+    // so a mismatched resume is refused while the output directory is still
+    // internally consistent -- encode would otherwise overwrite combined.map and
+    // leave it disagreeing with the models already on disk.
+    auto manifest = run_manifest::build(pre_opts, enc_opts, train_opts);
+    if (train_opts.resume)
+        run_manifest::enforce(enc_opts.output_dir, manifest, train_opts.resume_force,
+                              /*include_layout=*/false);
+    try {
+        auto enc = pipeline::encode(enc_opts);
+
+        // Layout fingerprints exist only once the matrix is assembled. If these
+        // disagree the columns moved despite matching settings, so existing
+        // models index different features; that is never resumable.
+        run_manifest::add_layout(manifest, enc);
+        if (train_opts.resume)
+            run_manifest::enforce(enc_opts.output_dir, manifest, train_opts.resume_force,
+                                  /*include_layout=*/true);
+        run_manifest::write(enc_opts.output_dir, manifest);
+        auto train_result = pipeline::train(enc, train_opts);
+
+        // Score every fitted model against the training data, so each lambda dir
+        // gets eval.txt / eval_SPS_SPP.txt / eval_gene_predictions.txt without a
+        // separate evaluate invocation. Mirrors drphylo's per-lambda evaluate.
+        // Skipped when regression was skipped (--method none): there are no
+        // weights to score.
+        if (!no_evaluate && !train_result.weights_paths.empty()) {
+            std::cout << "\n--- Phase 4: Evaluation ---\n";
+            std::cout << "  Models to score: " << train_result.weights_paths.size() << "\n";
+            // Read back the resolved config rather than reusing pre_opts, whose
+            // cache_dir/num_threads may still hold pre-resolution defaults.
+            auto pre_cfg = pipeline::read_preprocess_config(enc_opts.output_dir);
+            for (auto& wp : train_result.weights_paths) {
+                pipeline::EvaluateOptions eopts;
+                eopts.weights_path = wp;
+                eopts.list_path    = pre_cfg.list_path;
+                eopts.output_file  = eval_output_for(wp);
+                eopts.hyp_path     = enc_opts.hyp_path;   // enables accuracy metrics
+                eopts.no_visualize = true;                // one SVG per grid point is rarely wanted
+                eopts.datatype     = pre_cfg.datatype;
+                eopts.het_mode     = pre_cfg.het_mode;
+                eopts.num_threads  = pre_cfg.num_threads;
+                eopts.cache_dir    = pre_cfg.cache_dir;
+                eopts.minor_alleles_path = enc_opts.output_dir / "minor_alleles.txt";
+                eopts.tiered_minor_alleles_path =
+                    enc_opts.output_dir / "tiered_minor_alleles.txt";
+                pipeline::evaluate(eopts);
+            }
+        }
+
+        std::cout << "\n--- Summary ---\n";
+        std::cout << "  Features matrix: " << enc.features.n_rows << " x " << enc.features.n_cols << "\n";
+        std::cout << "  Response vector: 1 x " << enc.responses.n_elem << "\n";
+    } catch (const std::runtime_error& e) {
+        if (std::string_view(e.what()).starts_with("max_mem_exceeded")
+            && train_opts.adaptive_sparsification) {
+            // The failed encode's metadata pages are still retained by
+            // glibc; release them before the adaptive path starts.
+            pipeline_utils::release_freed_heap();
+            std::cout << "[adaptive] max_mem exceeded — starting adaptive sparsification\n";
+            pipeline::adaptive_train(enc_opts, train_opts);
+        } else {
+            throw;
+        }
+    }
+}
+
 int run_train(int argc, char* argv[]) {
-    if (argc < 5) {
-        std::cerr << "Error: train requires <list.txt> <hypothesis.txt> <output_dir>\n";
+    // --tree switches to the two-positional layout, so it has to be found before
+    // the positionals can be read.
+    std::string tree_file;
+    bool has_clade_flag = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--tree") {
+            if (i + 1 >= argc || argv[i+1][0] == '\0' || argv[i+1][0] == '-')
+                throw std::runtime_error("--tree requires a Newick file");
+            tree_file = argv[i+1];
+        }
+        if (a == "--clade-list" || a == "--gen-clade-list") has_clade_flag = true;
+    }
+    const bool tree_mode = !tree_file.empty();
+
+    if (has_clade_flag && !tree_mode)
+        throw std::runtime_error("--clade-list and --gen-clade-list require --tree <tree.nwk>");
+
+    if (argc < (tree_mode ? 4 : 5)
+        || (tree_mode && (argv[2][0] == '-' || argv[3][0] == '-'))) {
+        std::cerr << "Error: train usage:\n"
+                  << "  train <list.txt> <hypothesis.txt> <output_dir> [options]\n"
+                  << "  train <list.txt> <output_dir> --tree <tree.nwk> [options]\n";
         print_help(argv[0], "train");
         return 1;
     }
 
+    // The hypotheses come from the tree, so a third positional is a mistake -- and
+    // one that would otherwise make the hypothesis file the output directory.
+    if (tree_mode && argc > 4 && argv[4][0] != '-'
+        && std::string_view(argv[4]) != "row" && std::string_view(argv[4]) != "column")
+        throw std::runtime_error(
+            "--tree replaces the hypothesis file; use: train <list.txt> <output_dir> --tree <tree.nwk>");
+
+    const fs::path output_dir = tree_mode ? argv[3] : argv[4];
+    const int      extra_start = tree_mode ? 4 : 5;
+
     pipeline::PreprocessOptions pre_opts;
     pre_opts.list_path   = argv[2];
-    pre_opts.output_dir  = argv[4];
+    pre_opts.output_dir  = output_dir;
     pre_opts.binary_dir  = fs::path(argv[0]).parent_path();
+    pre_opts.tree_path   = tree_file;
 
     pipeline::EncodeOptions enc_opts;
-    enc_opts.output_dir  = argv[4];
-    enc_opts.hyp_path    = argv[3];
+    enc_opts.output_dir  = output_dir;
+    if (!tree_mode) enc_opts.hyp_path = argv[3];
 
     pipeline::TrainOptions train_opts;
-    train_opts.output_dir = argv[4];
+    train_opts.output_dir = output_dir;
     train_opts.method     = "sg_lasso_logisticr";  // default; --method none skips regression
 
     bool het_mode_set = false;
     bool no_evaluate  = false;
 
-    for (int i = 5; i < argc; ++i) {
+    for (int i = extra_start; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "row")         pre_opts.orientation = pff::Orientation::ROW_MAJOR;
         else if (arg == "column") pre_opts.orientation = pff::Orientation::COLUMN_MAJOR;
+        else if (arg == "--tree"           && i+1<argc) ++i;   // already captured
+        else if (arg == "--clade-list"     && i+1<argc) pre_opts.clade_list_file = argv[++i];
+        else if (arg == "--gen-clade-list" && i+1<argc) pre_opts.gen_clade_spec  = argv[++i];
         else if (arg == "--cache-dir"  && i+1<argc) pre_opts.cache_dir = argv[++i];
         else if (arg == "--min-minor"  && i+1<argc) { pre_opts.min_minor = std::stoi(argv[++i]); enc_opts.min_minor = pre_opts.min_minor; }
         else if (arg == "--dlt")        pre_opts.use_dlt = true;
@@ -521,9 +668,17 @@ int run_train(int argc, char* argv[]) {
         else if (arg == "--minor-column") enc_opts.minor_column = true;
         else if (arg == "--tiered-minor-col") enc_opts.tiered_minor_col = true;
         else if (arg == "--class-bal"  && i+1<argc) {
-            enc_opts.class_bal = argv[++i];
-            if (enc_opts.class_bal != "up" && enc_opts.class_bal != "down" && enc_opts.class_bal != "weighted")
-                throw std::runtime_error("--class-bal must be up, down, or weighted");
+            const std::string cb = argv[++i];
+            const bool phylo = cb == "phylo" || cb == "phylo_1" || cb == "phylo_2";
+            if (cb != "up" && cb != "down" && cb != "weighted" && !(tree_mode && phylo))
+                throw std::runtime_error(tree_mode
+                    ? "--class-bal must be up, down, weighted, phylo, phylo_1, or phylo_2"
+                    : "--class-bal must be up, down, or weighted");
+            // As in drphylo, the value also decides which species a clade is
+            // contrasted with. The phylo modes act only there: they shape the
+            // hypothesis and leave train's own balancing off.
+            pre_opts.class_bal_phylo = cb;
+            enc_opts.class_bal = phylo ? "" : cb;
         }
         else if (arg == "--dropout"    && i+1<argc) {
             enc_opts.dropout_labels = load_dropout_labels(argv[++i]);
@@ -624,74 +779,67 @@ int run_train(int argc, char* argv[]) {
                                  "(they choose cross-validation folds)");
     if (train_opts.resume_skip_failed && !train_opts.resume)
         throw std::runtime_error("--resume-skip-failed requires --resume");
-
-    pipeline::preprocess(pre_opts);
-
-    // Settings that determine which models a run produces. Checked BEFORE encode
-    // so a mismatched resume is refused while the output directory is still
-    // internally consistent -- encode would otherwise overwrite combined.map and
-    // leave it disagreeing with the models already on disk.
-    auto manifest = run_manifest::build(pre_opts, enc_opts, train_opts);
-    if (train_opts.resume)
-        run_manifest::enforce(enc_opts.output_dir, manifest, train_opts.resume_force,
-                              /*include_layout=*/false);
-    try {
-        auto enc = pipeline::encode(enc_opts);
-
-        // Layout fingerprints exist only once the matrix is assembled. If these
-        // disagree the columns moved despite matching settings, so existing
-        // models index different features; that is never resumable.
-        run_manifest::add_layout(manifest, enc);
-        if (train_opts.resume)
-            run_manifest::enforce(enc_opts.output_dir, manifest, train_opts.resume_force,
-                                  /*include_layout=*/true);
-        run_manifest::write(enc_opts.output_dir, manifest);
-        auto train_result = pipeline::train(enc, train_opts);
-
-        // Score every fitted model against the training data, so each lambda dir
-        // gets eval.txt / eval_SPS_SPP.txt / eval_gene_predictions.txt without a
-        // separate evaluate invocation. Mirrors drphylo's per-lambda evaluate.
-        // Skipped when regression was skipped (--method none): there are no
-        // weights to score.
-        if (!no_evaluate && !train_result.weights_paths.empty()) {
-            std::cout << "\n--- Phase 4: Evaluation ---\n";
-            std::cout << "  Models to score: " << train_result.weights_paths.size() << "\n";
-            // Read back the resolved config rather than reusing pre_opts, whose
-            // cache_dir/num_threads may still hold pre-resolution defaults.
-            auto pre_cfg = pipeline::read_preprocess_config(enc_opts.output_dir);
-            for (auto& wp : train_result.weights_paths) {
-                pipeline::EvaluateOptions eopts;
-                eopts.weights_path = wp;
-                eopts.list_path    = pre_cfg.list_path;
-                eopts.output_file  = eval_output_for(wp);
-                eopts.hyp_path     = enc_opts.hyp_path;   // enables accuracy metrics
-                eopts.no_visualize = true;                // one SVG per grid point is rarely wanted
-                eopts.datatype     = pre_cfg.datatype;
-                eopts.het_mode     = pre_cfg.het_mode;
-                eopts.num_threads  = pre_cfg.num_threads;
-                eopts.cache_dir    = pre_cfg.cache_dir;
-                eopts.minor_alleles_path = enc_opts.output_dir / "minor_alleles.txt";
-                eopts.tiered_minor_alleles_path =
-                    enc_opts.output_dir / "tiered_minor_alleles.txt";
-                pipeline::evaluate(eopts);
-            }
-        }
-
-        std::cout << "\n--- Summary ---\n";
-        std::cout << "  Features matrix: " << enc.features.n_rows << " x " << enc.features.n_cols << "\n";
-        std::cout << "  Response vector: 1 x " << enc.responses.n_elem << "\n";
-    } catch (const std::runtime_error& e) {
-        if (std::string_view(e.what()).starts_with("max_mem_exceeded")
-            && train_opts.adaptive_sparsification) {
-            // The failed encode's metadata pages are still retained by
-            // glibc; release them before the adaptive path starts.
-            pipeline_utils::release_freed_heap();
-            std::cout << "[adaptive] max_mem exceeded — starting adaptive sparsification\n";
-            pipeline::adaptive_train(enc_opts, train_opts);
-        } else {
-            throw;
-        }
+    if (tree_mode) {
+        if (pre_opts.clade_list_file.empty() && pre_opts.gen_clade_spec.empty())
+            throw std::runtime_error("--tree requires --clade-list or --gen-clade-list");
+        // One path, many matrices: every clade would overwrite the one before it.
+        if (!enc_opts.write_features_path.empty() || !enc_opts.write_features_transposed_path.empty())
+            throw std::runtime_error("--write-features / --write-features-transposed cannot be used "
+                                     "with --tree (each clade would overwrite the same file)");
     }
+
+    if (!tree_mode) {
+        train_hypothesis(pre_opts, enc_opts, train_opts, no_evaluate);
+        return 0;
+    }
+
+    // Tree mode: turn the tree into one hypothesis file per clade, then train each
+    // exactly as if that file had been given on the command line.
+    auto hyp_files = pipeline::preprocess(pre_opts);
+    if (hyp_files.empty())
+        throw std::runtime_error("none of the requested clades were found in "
+                                 + pre_opts.tree_path.string());
+
+    for (size_t k = 0; k < hyp_files.size(); ++k) {
+        const fs::path clade_dir = hyp_files[k].parent_path();
+        const std::string clade  = clade_dir.filename().string();
+        std::cout << "\n=== Train clade: " << clade
+                  << " (" << (k + 1) << "/" << hyp_files.size() << ") ===\n";
+
+        // Clearing tree_path is what makes this an ordinary single-hypothesis run.
+        pipeline::PreprocessOptions pre = pre_opts;
+        pre.output_dir = clade_dir;
+        pre.tree_path.clear();
+
+        pipeline::EncodeOptions enc = enc_opts;
+        enc.output_dir = clade_dir;
+        enc.hyp_path   = hyp_files[k];
+
+        pipeline::TrainOptions tr = train_opts;
+        tr.output_dir = clade_dir;
+
+        // A clade the interrupted run never reached has nothing to resume, and one
+        // that went through adaptive sparsification records no manifest. Train
+        // those fresh rather than letting the first of them abort the whole tree.
+        if (tr.resume && (!fs::exists(clade_dir / "models.tsv")
+                          || !fs::exists(clade_dir / "run_manifest")))
+            tr.resume = tr.resume_force = false;
+
+        // Checked before the shortcut below, so a clade that finished under
+        // different settings is refused rather than silently reused.
+        if (tr.resume)
+            run_manifest::enforce(clade_dir, run_manifest::build(pre, enc, tr),
+                                  tr.resume_force, /*include_layout=*/false);
+        if (tr.resume && !no_evaluate && train_run_is_finished(clade_dir)) {
+            std::cout << clade << ": already complete, reusing\n";
+            continue;
+        }
+
+        train_hypothesis(pre, enc, tr, no_evaluate);
+    }
+
+    std::cout << "\nFinished " << hyp_files.size() << " clade(s) from "
+              << pre_opts.tree_path.string() << "\n";
 
     return 0;
 }
