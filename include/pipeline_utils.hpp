@@ -253,9 +253,9 @@ inline SourceStamp parse_stamp(const std::string& size_str, const std::string& m
 // 0, or 1. Entries labelled 0 are dropped -- a 0 marks a sample deliberately
 // left unlabelled, not an error.
 //
-// Shared so that train and evaluate report the same diagnostics for the same
-// file. They previously parsed it independently, and evaluate's copy called
-// std::stod unguarded: a stray header line surfaced as the library's own
+// Shared so that every command reports the same diagnostics for the same file.
+// evaluate and aim previously had their own parsers, which called std::stod
+// unguarded: a stray header line surfaced as the library's own
 // "stod" / "invalid stod argument" with no file, no line number, and no hint
 // that the response file was at fault.
 // ---------------------------------------------------------------------------

@@ -1512,21 +1512,9 @@ int run_aim(int argc, char* argv[]) {
     // Read hypothesis
     std::vector<std::string> hyp_species;
     std::vector<double>      hyp_responses;
-    {
-        std::ifstream hf(aim_hyp_path);
-        if (!hf) throw std::runtime_error("Cannot open hypothesis: " + aim_hyp_path.string());
-        std::string line;
-        while (std::getline(hf, line)) {
-            if (!line.empty() && line.back()=='\r') line.pop_back();
-            if (line.empty()) continue;
-            auto delim = line.find('\t');
-            if (delim == std::string::npos) delim = line.find(' ');
-            if (delim == std::string::npos) continue;
-            double val = std::stod(line.substr(delim+1));
-            if (val == 0.0) continue;
-            hyp_species.push_back(line.substr(0, delim));
-            hyp_responses.push_back(val);
-        }
+    for (auto& e : pipeline_utils::read_hypothesis_file(aim_hyp_path)) {
+        hyp_species.push_back(e.name);
+        hyp_responses.push_back(e.value);
     }
     int N_hyp = static_cast<int>(hyp_species.size());
     int pos_count = 0, neg_count = 0;
