@@ -47,8 +47,8 @@ struct EncodeOptions {
     uint64_t max_mem    = uint64_t(8) * 1024 * 1024 * 1024;  // abort if estimated matrix exceeds this (bytes); default 8 GB
     bool     disable_mc = false; // if true, warn instead of throwing on max_mem exceeded
     uint32_t lambda_count = 1;   // number of lambda pairs (for peak memory estimate)
-    // Numeric-only column-wise feature transform applied after class balancing,
-    // before the matrix is handed to the solver. Modes: none|center|zscore|slep.
+    // Column-wise feature transform for numeric and VCF input, fitted on the rows
+    // left after class balancing. Modes: none|center|zscore|slep.
     // The "auto" sentinel is resolved by main.cpp after datatype is known:
     // numeric -> "slep", anything else -> "none". See SLEP mcLeastR.m opts.nFlag
     // for the "slep" mode reference.

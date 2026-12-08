@@ -3,6 +3,7 @@
 #include "pipeline_utils.hpp"
 #include "process_log.hpp"
 #include "encoder.hpp"
+#include "feature_normalize.hpp"
 #include "input_detection.hpp"
 #include "numeric_parser.hpp"
 #include "fasta_parser.hpp"
@@ -23,6 +24,45 @@
 #include <atomic>
 
 namespace pipeline {
+
+// The rows --class-bal up/down trains on, in order, as indices into the hypothesis
+// file's samples: `down` leaves some out, `up` repeats some. Empty for every other
+// mode, which trains on the samples as they are.
+static std::vector<uint32_t> select_balanced_rows(const std::string&        class_bal,
+                                                  const std::vector<float>& hyp_values)
+{
+    if (class_bal != "up" && class_bal != "down") return {};
+
+    std::vector<uint32_t> pos_idx, neg_idx;
+    for (uint32_t i = 0; i < hyp_values.size(); ++i) {
+        if (hyp_values[i] > 0.0f) pos_idx.push_back(i);
+        else if (hyp_values[i] < 0.0f) neg_idx.push_back(i);
+    }
+    if (pos_idx.empty() || neg_idx.empty())
+        throw std::runtime_error("--class-bal " + class_bal
+            + " needs samples of both classes, but the hypothesis has only one");
+
+    auto& majority = (pos_idx.size() > neg_idx.size()) ? pos_idx : neg_idx;
+    auto& minority = (pos_idx.size() > neg_idx.size()) ? neg_idx : pos_idx;
+    std::mt19937 rng(0);
+
+    if (class_bal == "down") {
+        std::shuffle(majority.begin(), majority.end(), rng);
+        majority.resize(minority.size());
+    } else {
+        std::uniform_int_distribution<size_t> dist(0, minority.size() - 1);
+        std::vector<uint32_t> extra;
+        while (minority.size() + extra.size() < majority.size())
+            extra.push_back(minority[dist(rng)]);
+        minority.insert(minority.end(), extra.begin(), extra.end());
+    }
+
+    std::vector<uint32_t> rows;
+    rows.insert(rows.end(), pos_idx.begin(), pos_idx.end());
+    rows.insert(rows.end(), neg_idx.begin(), neg_idx.end());
+    if (class_bal == "down") std::sort(rows.begin(), rows.end());
+    return rows;
+}
 
 EncodeResult encode(const EncodeOptions& opts)
 {
@@ -147,6 +187,10 @@ EncodeResult encode(const EncodeOptions& opts)
     // 6. Phase 2 encoding
     // ----------------------------------------------------------------
     uint32_t N = static_cast<uint32_t>(hyp_seq_names.size());
+
+    // Chosen now so feature normalization can be fitted on these rows; the matrix
+    // itself is cut down (or extended) to them in step 8.
+    const std::vector<uint32_t> balanced_rows = select_balanced_rows(opts.class_bal, hyp_values);
 
     uint64_t total_cols = 0;
     int n_aligned = 0, failed_count = 0;
@@ -466,56 +510,18 @@ EncodeResult encode(const EncodeOptions& opts)
             }
         }
 
-        // Numeric-only optional column-wise feature normalization. Runs after class
-        // balancing on the exact matrix the solver will see. Modes: center, zscore,
-        // slep (mcLeastR.m opts.nFlag=1: center then divide by sqrt(sum(x^2)/N)).
+        // Optional column-wise feature normalization. Fitted on the rows class
+        // balancing will keep, so it describes the matrix the solver sees, but
+        // applied to every row: the ones balancing drops are still wanted by
+        // --write-features.
         if (opts.feature_normalize != "none") {
             const std::string& mode = opts.feature_normalize;
-            if (mode != "center" && mode != "zscore" && mode != "slep")
-                throw std::runtime_error("--feature-normalize: unknown mode '"
-                    + mode + "' (expected: none, center, zscore, slep)");
-
+            feature_normalize::validate_mode(mode);
             std::cout << "\nFeature normalization: mode=" << mode
                       << ", " << total_cols << " column(s)\n";
 
-            std::vector<double> means(total_cols, 0.0);
-            std::vector<double> scales(total_cols, 1.0);
-
-            for (uint64_t j = 0; j < total_cols; ++j) {
-                double s = 0.0;
-                for (uint32_t i = 0; i < N; ++i) s += features(i, j);
-                means[j] = s / static_cast<double>(N);
-            }
-
-            if (mode == "zscore") {
-                for (uint64_t j = 0; j < total_cols; ++j) {
-                    double s2 = 0.0;
-                    for (uint32_t i = 0; i < N; ++i) {
-                        double d = static_cast<double>(features(i, j)) - means[j];
-                        s2 += d * d;
-                    }
-                    double sd = std::sqrt(s2 / static_cast<double>(N));
-                    scales[j] = (std::abs(sd) <= 1e-10) ? 1.0 : sd;
-                }
-            } else if (mode == "slep") {
-                // SLEP nu = sqrt(sum(A.^2)/m) — computed on the original column.
-                for (uint64_t j = 0; j < total_cols; ++j) {
-                    double s2 = 0.0;
-                    for (uint32_t i = 0; i < N; ++i) {
-                        double x = static_cast<double>(features(i, j));
-                        s2 += x * x;
-                    }
-                    double rms = std::sqrt(s2 / static_cast<double>(N));
-                    scales[j] = (std::abs(rms) <= 1e-10) ? 1.0 : rms;
-                }
-            }
-
-            for (uint64_t j = 0; j < total_cols; ++j) {
-                float m = static_cast<float>(means[j]);
-                float s = static_cast<float>(scales[j]);
-                for (uint32_t i = 0; i < N; ++i)
-                    features(i, j) = (features(i, j) - m) / s;
-            }
+            const auto norm = feature_normalize::fit(features, mode, balanced_rows);
+            feature_normalize::apply(features, norm);
 
             {
                 std::ofstream nf(opts.output_dir / "feature_normalization.txt");
@@ -527,7 +533,7 @@ EncodeResult encode(const EncodeOptions& opts)
                     if (nr.failed) continue;
                     for (auto& feat_name : nr.feature_labels) {
                         nf << nr.stem << '_' << feat_name << '\t'
-                           << means[pos] << '\t' << scales[pos] << '\n';
+                           << norm.mean[pos] << '\t' << norm.scale[pos] << '\n';
                         ++pos;
                     }
                 }
@@ -1118,78 +1124,43 @@ EncodeResult encode(const EncodeOptions& opts)
     // ----------------------------------------------------------------
     std::map<std::string, std::string> extra_params;
 
-    if (!opts.class_bal.empty()) {
-        std::vector<uint32_t> pos_idx, neg_idx;
-        for (uint32_t i = 0; i < N; ++i) {
-            if (hyp_values[i] > 0.0f) pos_idx.push_back(i);
-            else if (hyp_values[i] < 0.0f) neg_idx.push_back(i);
+    if (!balanced_rows.empty()) {
+        const uint32_t n_kept = static_cast<uint32_t>(balanced_rows.size());
+        arma::fmat new_features(n_kept, features.n_cols);
+        std::vector<float>       new_hyp_values(n_kept);
+        std::vector<std::string> new_seq_names(n_kept);
+        for (uint32_t i = 0; i < n_kept; ++i) {
+            new_features.row(i) = features.row(balanced_rows[i]);
+            new_hyp_values[i]   = hyp_values[balanced_rows[i]];
+            new_seq_names[i]    = hyp_seq_names[balanced_rows[i]];
         }
-        std::mt19937 rng(0);
-
-        if (opts.class_bal == "down") {
-            auto& majority = (pos_idx.size() > neg_idx.size()) ? pos_idx : neg_idx;
-            auto& minority = (pos_idx.size() <= neg_idx.size()) ? pos_idx : neg_idx;
-            std::shuffle(majority.begin(), majority.end(), rng);
-            majority.resize(minority.size());
-            std::vector<uint32_t> keep;
-            keep.insert(keep.end(), pos_idx.begin(), pos_idx.end());
-            keep.insert(keep.end(), neg_idx.begin(), neg_idx.end());
-            std::sort(keep.begin(), keep.end());
-            arma::fmat new_features(keep.size(), features.n_cols);
-            arma::frowvec new_responses(keep.size());
-            for (size_t ki = 0; ki < keep.size(); ++ki) {
-                new_features.row(ki) = features.row(keep[ki]);
-                new_responses(ki) = hyp_values[keep[ki]];
-            }
-            features = std::move(new_features);
-            N = static_cast<uint32_t>(keep.size());
-            hyp_values.resize(N);
-            for (uint32_t i = 0; i < N; ++i) hyp_values[i] = new_responses(i);
-            // rebuild seq_names to match kept indices
-            std::vector<std::string> new_seq_names(N);
-            for (uint32_t i = 0; i < N; ++i) new_seq_names[i] = hyp_seq_names[keep[i]];
-            hyp_seq_names = std::move(new_seq_names);
+        features      = std::move(new_features);
+        hyp_values    = std::move(new_hyp_values);
+        hyp_seq_names = std::move(new_seq_names);
+        N = n_kept;
+        if (opts.class_bal == "down")
             std::cout << "Class balance (down): " << N << " samples retained\n";
-        } else if (opts.class_bal == "up") {
-            auto& majority = (pos_idx.size() >= neg_idx.size()) ? pos_idx : neg_idx;
-            auto& minority = (pos_idx.size() < neg_idx.size()) ? pos_idx : neg_idx;
-            std::uniform_int_distribution<size_t> dist(0, minority.size() - 1);
-            std::vector<uint32_t> extra;
-            while (minority.size() + extra.size() < majority.size())
-                extra.push_back(minority[dist(rng)]);
-            minority.insert(minority.end(), extra.begin(), extra.end());
-            std::vector<uint32_t> keep;
-            keep.insert(keep.end(), pos_idx.begin(), pos_idx.end());
-            keep.insert(keep.end(), neg_idx.begin(), neg_idx.end());
-            arma::fmat new_features(keep.size(), features.n_cols);
-            arma::frowvec new_responses(keep.size());
-            for (size_t ki = 0; ki < keep.size(); ++ki) {
-                new_features.row(ki) = features.row(keep[ki]);
-                new_responses(ki) = hyp_values[keep[ki]];
-            }
-            features = std::move(new_features);
-            N = static_cast<uint32_t>(keep.size());
-            hyp_values.resize(N);
-            for (uint32_t i = 0; i < N; ++i) hyp_values[i] = new_responses(i);
-            std::vector<std::string> new_seq_names(N);
-            for (uint32_t i = 0; i < N; ++i) new_seq_names[i] = hyp_seq_names[keep[i]];
-            hyp_seq_names = std::move(new_seq_names);
+        else
             std::cout << "Class balance (up): " << N << " samples (upsampled minority)\n";
-        } else if (opts.class_bal == "weighted") {
-            double pos_w = 1.0;
-            double neg_w = (neg_idx.size() > 0 && pos_idx.size() > 0)
-                           ? static_cast<double>(pos_idx.size()) / neg_idx.size()
-                           : 1.0;
-            fs::path sw_path = opts.output_dir / "sweights.txt";
-            {
-                std::ofstream sf(sw_path);
-                sf << std::fixed << std::setprecision(6);
-                sf << pos_w << "\n" << neg_w << "\n";
-            }
-            extra_params["sWeight"] = sw_path.string();
-            std::cout << "Class balance (weighted): sWeight written -> " << sw_path.string()
-                      << " (pos=" << pos_w << " neg=" << neg_w << ")\n";
+    } else if (opts.class_bal == "weighted") {
+        size_t n_pos = 0, n_neg = 0;
+        for (float v : hyp_values) {
+            if (v > 0.0f) ++n_pos;
+            else if (v < 0.0f) ++n_neg;
         }
+        double pos_w = 1.0;
+        double neg_w = (n_neg > 0 && n_pos > 0)
+                       ? static_cast<double>(n_pos) / n_neg
+                       : 1.0;
+        fs::path sw_path = opts.output_dir / "sweights.txt";
+        {
+            std::ofstream sf(sw_path);
+            sf << std::fixed << std::setprecision(6);
+            sf << pos_w << "\n" << neg_w << "\n";
+        }
+        extra_params["sWeight"] = sw_path.string();
+        std::cout << "Class balance (weighted): sWeight written -> " << sw_path.string()
+                  << " (pos=" << pos_w << " neg=" << neg_w << ")\n";
     }
 
     // ----------------------------------------------------------------
