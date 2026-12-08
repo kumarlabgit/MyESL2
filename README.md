@@ -310,7 +310,7 @@ Optionally compare those predictions to known labels for accuracy assessment.
 | `--gene-limit N` | | Maximum genes displayed in auto-generated SVG (default: 20) |
 | `--species-limit N` | | Maximum species displayed in auto-generated SVG (default: 20) |
 
-If the model was trained with `--feature-normalize`, `evaluate` automatically loads `feature_normalization.txt` (searched first as a sibling of `weights.txt`, then in the parent directory for `lambda_N/weights.txt` layouts) and applies the same column-wise transform to new data before scoring. No CLI flag is required. Models trained without normalization have no such file; the lookup is silently skipped and evaluate runs as before.
+If the model was trained with `--feature-normalize`, `evaluate` automatically loads `feature_normalization.txt` (searched first as a sibling of `weights.txt`, then in the parent directory for `lambda_N/weights.txt` layouts, then one level further up for `penalty_N/lambda_N/weights.txt` layouts) and applies the same column-wise transform to new data before scoring. No CLI flag is required. Models trained without normalization have no such file; evaluate then scores the data as it is, and for numeric input prints a line saying so.
 
 **Outputs** (all written next to `<output_file>` in the same directory):
 - `<output_file>` — TSV with columns: `SequenceID`, `PredictedValue`, and (only when `--hypothesis` is supplied) `TrueValue`

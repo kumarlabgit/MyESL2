@@ -52,6 +52,35 @@ static void append_list_line(const std::string& raw, const fs::path& list_dir,
     }
 }
 
+// Where a file that training left in its output directory may be, relative to one
+// of the models it produced, nearest first. A model sits in the run directory, in
+// its lambda_N/, or -- when the run swept several group penalties -- one level
+// deeper in penalty_N/lambda_N/. The third level is searched only under penalty_N,
+// so that an unrelated run higher up the tree is never mistaken for this model's.
+static std::vector<fs::path> run_file_candidates(const fs::path& weights_path,
+                                                 const std::string& name) {
+    // Absolute, so that a bare "weights.txt" still has parents to look in.
+    const fs::path dir    = fs::absolute(weights_path).lexically_normal().parent_path();
+    const fs::path parent = dir.parent_path();
+    std::vector<fs::path> out = {dir / name, parent / name};
+
+    const std::string p = parent.filename().string();
+    const std::string prefix = "penalty_";
+    if (p.size() > prefix.size() && p.compare(0, prefix.size(), prefix) == 0
+        && p.find_first_not_of("0123456789", prefix.size()) == std::string::npos)
+        out.push_back(parent.parent_path() / name);
+    return out;
+}
+
+// `given` if it exists, otherwise the first candidate that does, otherwise empty.
+static fs::path find_run_file(const fs::path& weights_path, const std::string& name,
+                              const fs::path& given = {}) {
+    if (!given.empty() && fs::exists(given)) return given;
+    for (const auto& cand : run_file_candidates(weights_path, name))
+        if (fs::exists(cand)) return cand;
+    return {};
+}
+
 static std::vector<std::string> read_fasta_seq_ids_only(const fs::path& p) {
     std::vector<std::string> ids;
     std::ifstream f(p);
@@ -175,9 +204,7 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
         if (is_vcf) {
             std::string mode = opts.het_mode;
             if (mode.empty()) {
-                for (const auto& cand : {
-                        weights_path.parent_path() / "vcf_encoding.txt",
-                        weights_path.parent_path().parent_path() / "vcf_encoding.txt" }) {
+                for (const auto& cand : run_file_candidates(weights_path, "vcf_encoding.txt")) {
                     std::ifstream vf(cand);
                     if (!vf) continue;
                     std::string line;
@@ -210,16 +237,10 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
         }
 
         // --- Load optional feature_normalization.txt written by encode (numeric only) ---
-        // Look first as a sibling of weights.txt, then in the parent dir (handles
-        // both flat output dirs and per-lambda layouts like <run>/lambda_N/weights.txt).
         std::map<std::string, std::pair<double, double>> norm_params;
         std::string norm_mode;
         {
-            std::vector<fs::path> candidates = {
-                weights_path.parent_path() / "feature_normalization.txt",
-                weights_path.parent_path().parent_path() / "feature_normalization.txt",
-            };
-            for (const auto& cand : candidates) {
+            for (const auto& cand : run_file_candidates(weights_path, "feature_normalization.txt")) {
                 if (!fs::exists(cand)) continue;
                 std::ifstream nf(cand);
                 if (!nf) continue;
@@ -246,6 +267,11 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
                           << cand.string() << "\n";
                 break;
             }
+            // Numeric models are normalized unless training was told otherwise, so
+            // not finding the file is worth saying: the scores depend on it.
+            if (norm_params.empty() && !is_vcf)
+                std::cout << "Feature normalization: none (no feature_normalization.txt found for "
+                          << weights_path.string() << ")\n";
         }
 
         // --- Parse raw weights (label → weight) ---
@@ -587,15 +613,12 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
         // --- Load minor_alleles.txt if minor entries exist ---
         std::map<std::string, std::vector<std::pair<uint32_t, char>>> minor_alleles_by_gene;
         if (!minor_entries.empty()) {
-            fs::path ma_path = opts.minor_alleles_path;
-            if (ma_path.empty())
-                ma_path = weights_path.parent_path() / "minor_alleles.txt";
-            if (!fs::exists(ma_path))
-                ma_path = weights_path.parent_path().parent_path() / "minor_alleles.txt";
+            fs::path ma_path = find_run_file(weights_path, "minor_alleles.txt",
+                                             opts.minor_alleles_path);
             std::ifstream mf(ma_path);
             if (!mf) throw std::runtime_error(
-                "minor_alleles.txt required for _minor weights but not found (tried: "
-                + ma_path.string() + ")");
+                "minor_alleles.txt required for _minor weights but not found near "
+                + weights_path.string() + "; pass it with --minor-alleles");
             std::string mline;
             while (std::getline(mf, mline)) {
                 if (mline.empty()) continue;
@@ -616,15 +639,12 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
         // Map: stem -> [(pos, allele, freq), ...]
         std::map<std::string, std::vector<std::tuple<uint32_t, char, float>>> tiered_alleles_by_gene;
         if (!tiered_minor_entries.empty()) {
-            fs::path tma_path = opts.tiered_minor_alleles_path;
-            if (tma_path.empty())
-                tma_path = weights_path.parent_path() / "tiered_minor_alleles.txt";
-            if (!fs::exists(tma_path))
-                tma_path = weights_path.parent_path().parent_path() / "tiered_minor_alleles.txt";
+            fs::path tma_path = find_run_file(weights_path, "tiered_minor_alleles.txt",
+                                              opts.tiered_minor_alleles_path);
             std::ifstream tf(tma_path);
             if (!tf) throw std::runtime_error(
-                "tiered_minor_alleles.txt required for _tminor weights but not found (tried: "
-                + tma_path.string() + ")");
+                "tiered_minor_alleles.txt required for _tminor weights but not found near "
+                + weights_path.string() + "; pass it with --tiered-minor-alleles");
             std::string tline;
             while (std::getline(tf, tline)) {
                 if (tline.empty()) continue;
