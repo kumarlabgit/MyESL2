@@ -1,4 +1,5 @@
 #include "pipeline_train.hpp"
+#include "feature_normalize.hpp"
 #include "group_penalty.hpp"
 #include "pipeline_utils.hpp"
 #include "model_log.hpp"
@@ -17,6 +18,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <limits>
+#include <map>
+#include <memory>
 #include <cmath>
 #include <numeric>
 #include <random>
@@ -496,6 +499,15 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
                           << " duplicated row(s) kept in the same fold as their original\n";
         }
     }
+
+    // Encode leaves the matrix unnormalized when cross-validating; the CV loop below
+    // normalizes each fold from its own training samples.
+    const bool fold_normalize = enc.fold_normalize != "none";
+    if (fold_normalize && opts.nfolds == 0)
+        throw std::logic_error("train: features were left unnormalized but there are no folds");
+    if (fold_normalize)
+        std::cout << "  Feature normalization: " << enc.fold_normalize
+                  << ", fitted on each fold's training samples\n";
 
     // Step 7: Build sorted_stems_desc for numeric longest-prefix matching
     std::vector<std::string> sorted_stems_desc = enc.all_stems_ordered;
@@ -1091,9 +1103,24 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
                 // K-fold CV
                 std::vector<double> cv_preds(N, 0.0);
                 for (int k = 0; k < opts.nfolds; ++k) {
-                    auto regr = regression::createRegressionAnalysisXVal(
-                        method, features, responses, alg_table.t(), opts.params, lam,
-                        xval_idxs, k, opts.precision);
+                    std::unique_ptr<regression::RegressionAnalysis> regr;
+                    feature_normalize::Params norm;   // only when fold_normalize
+                    if (fold_normalize) {
+                        // Fitted on the training samples alone: a held-out sample
+                        // that helped set a column's scale would have helped decide
+                        // how heavily that column is penalized.
+                        const arma::uvec in_training = arma::find(xval_idxs != k);
+                        arma::fmat X = features.rows(in_training);
+                        const arma::frowvec y = responses.elem(in_training).t();
+                        norm = feature_normalize::fit(X, enc.fold_normalize);
+                        feature_normalize::apply(X, norm);
+                        regr = regression::createRegressionAnalysis(
+                            method, X, y, alg_table.t(), opts.params, lam, opts.precision);
+                    } else {
+                        regr = regression::createRegressionAnalysisXVal(
+                            method, features, responses, alg_table.t(), opts.params, lam,
+                            xval_idxs, k, opts.precision);
+                    }
                     fs::path fw = lam_dir / ("weights_fold_" + std::to_string(k) + ".txt");
                     {
                         pipeline_utils::AtomicOut wo(fw);
@@ -1107,6 +1134,45 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
                         write_grouped_weights(*regr, output_dir / "expanded.map",
                             lam_dir / ("weights_fold_" + std::to_string(k) + "_grouped.txt"));
 
+                    // Parse fold weights
+                    double fold_intercept = 0.0;
+                    std::vector<std::pair<uint64_t, double>> fold_weights;
+                    std::map<uint64_t, std::string> fold_features;   // column -> label, when fold_normalize
+                    {
+                        std::ifstream wf(fw);
+                        std::string line;
+                        while (std::getline(wf, line)) {
+                            if (line.empty()) continue;
+                            auto tab = line.find('\t');
+                            if (tab == std::string::npos) continue;
+                            std::string label = line.substr(0, tab);
+                            double w = std::stod(line.substr(tab + 1));
+                            if (label == "Intercept") { fold_intercept = w; continue; }
+                            auto it = label_to_col.find(label);
+                            if (it != label_to_col.end()) {
+                                fold_weights.emplace_back(it->second, w);
+                                if (fold_normalize) fold_features.emplace(it->second, label);
+                            }
+                        }
+                    }
+
+                    // How this fold's model expects its features scaled, for
+                    // evaluate. Covers only the features the model uses, so its size
+                    // follows the weights file's rather than the matrix's.
+                    const fs::path fold_norm_path = lam_dir
+                        / ("feature_normalization_fold_" + std::to_string(k) + ".txt");
+                    if (fold_normalize) {
+                        pipeline_utils::AtomicOut nf(fold_norm_path);
+                        nf << "# mode=" << enc.fold_normalize << "\n";
+                        nf << "Label\tMean\tScale\n";
+                        nf << std::setprecision(17);
+                        for (auto& [col, label] : fold_features)
+                            nf << label << '\t' << norm.mean[col] << '\t' << norm.scale[col] << '\n';
+                    } else {
+                        // Left by an earlier run into this directory; not this model's.
+                        fs::remove(fold_norm_path);
+                    }
+
                     if (cv_scores) {
                         // The fold model is fully written, so publish it as a
                         // scoreable model in its own right. Phase 4 picks it up
@@ -1119,33 +1185,18 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
                                  model_log::Status::Complete);
                     }
 
-                    // Parse fold weights
-                    double fold_intercept = 0.0;
-                    std::vector<std::pair<uint64_t, double>> fold_weights;
-                    {
-                        std::ifstream wf(fw);
-                        std::string line;
-                        while (std::getline(wf, line)) {
-                            if (line.empty()) continue;
-                            auto tab = line.find('\t');
-                            if (tab == std::string::npos) continue;
-                            std::string label = line.substr(0, tab);
-                            double w = std::stod(line.substr(tab + 1));
-                            if (label == "Intercept") { fold_intercept = w; continue; }
-                            auto it = label_to_col.find(label);
-                            if (it != label_to_col.end())
-                                fold_weights.emplace_back(it->second, w);
-                        }
-                    }
-
                     // Predict held-out
                     int held_out = 0;
                     for (uint32_t i = 0; i < N; ++i) {
                         if (xval_idxs(i) != static_cast<double>(k)) continue;
                         ++held_out;
                         double pred = fold_intercept;
-                        for (auto& [col, w] : fold_weights)
-                            pred += w * static_cast<double>(features(i, col));
+                        for (auto& [col, w] : fold_weights) {
+                            const float x = fold_normalize
+                                ? feature_normalize::value(features(i, col), norm, col)
+                                : features(i, col);
+                            pred += w * static_cast<double>(x);
+                        }
                         cv_preds[i] = pred;
                     }
 

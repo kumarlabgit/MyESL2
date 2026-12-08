@@ -199,11 +199,16 @@ inline Manifest build(const pipeline::PreprocessOptions& pre,
     m["identity.tiered_minor_col"]  = yn(enc.tiered_minor_col);
     m["identity.auto_bit_ct"]       = num(enc.auto_bit_ct);
     m["identity.feature_normalize"] = enc.feature_normalize;
-    // Up to 0.2.84 the transform was fitted on the samples as they were before
-    // --class-bal up/down, so such a run's models are on a different scale from any
-    // trained now. Its manifest lacks this key, which refuses the resume.
-    if (enc.feature_normalize != "none" && (enc.class_bal == "up" || enc.class_bal == "down"))
-        m["identity.normalize_fitted_on"] = "balanced samples";
+    // Up to 0.2.84 the transform was fitted on every sample, whatever --nfolds and
+    // --class-bal up/down did with them, so such a run's models are on a different
+    // scale from any trained now. Its manifest lacks this key, which refuses the
+    // resume.
+    if (enc.feature_normalize != "none") {
+        if (tr.nfolds > 0)
+            m["identity.normalize_fitted_on"] = "training folds";
+        else if (enc.class_bal == "up" || enc.class_bal == "down")
+            m["identity.normalize_fitted_on"] = "balanced samples";
+    }
     m["identity.precision"]         = (enc.precision == regression::Precision::FP64) ? "fp64" : "fp32";
     m["identity.dropout_count"]     = std::to_string(enc.dropout_labels.size());
 

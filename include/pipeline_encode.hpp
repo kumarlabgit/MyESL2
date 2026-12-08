@@ -13,6 +13,9 @@ namespace pipeline {
 
 struct EncodeResult {
     arma::fmat   features;                      // N × C, fp32
+    // Normalization still to be applied to `features`, fitted separately on each
+    // cross-validation fold's training rows. "none" when features are final.
+    std::string  fold_normalize = "none";
     arma::frowvec responses;                    // 1 × N, fp32
     arma::mat    alg_table;                     // 3 × n_groups
     std::vector<std::string> seq_names;         // sample names (post-balancing)
@@ -53,6 +56,10 @@ struct EncodeOptions {
     // numeric -> "slep", anything else -> "none". See SLEP mcLeastR.m opts.nFlag
     // for the "slep" mode reference.
     std::string feature_normalize = "auto";
+    // Set when cross-validating: leave the matrix unnormalized, for train() to
+    // normalize fold by fold. Fitting on the whole dataset here would let every
+    // fold's model be shaped by the samples it is about to be tested on.
+    bool        normalize_per_fold = false;
 };
 
 EncodeResult encode(const EncodeOptions& opts);

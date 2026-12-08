@@ -168,6 +168,8 @@ With `--tree`, each selected clade becomes a hypothesis of its own: the species 
 
 Statistics are computed in `double` for numerical stability and applied after class balancing on the exact matrix the solver sees. Zero-scale columns (`|scale| ≤ 1e-10`) have their scale clamped to `1.0`. The transform parameters are persisted to `<output_dir>/feature_normalization.txt` (TSV: `Label`, `Mean`, `Scale`, with a `# mode=<mode>` header), once per run — `evaluate` auto-loads this file and replays the identical transform on new data.
 
+With `--nfolds`, each fold is normalized separately: the statistics come from that fold's training samples only and are then applied to the samples it holds out, so held-out samples have no influence on the model that predicts them. Each fold's parameters are saved beside its weights as `feature_normalization_fold_k.txt`. The run-level `feature_normalization.txt` is still written and describes the matrix saved by `--write-features`, but no fold model uses it.
+
 #### Feature matrix output
 
 | Flag | Description |
@@ -275,6 +277,7 @@ output_dir/
 When `--nfolds` is used, each `lambda_N/` also contains:
 - `cv_predictions.txt` — Cross-validation predictions with TPR/TNR/FPR/FNR metrics
 - `weights_fold_k.txt` — Per-fold weights for k = 0…N-1
+- `feature_normalization_fold_k.txt` — Mean and scale of each feature that fold's model uses (only with `--feature-normalize`)
 
 ---
 
@@ -310,7 +313,7 @@ Optionally compare those predictions to known labels for accuracy assessment.
 | `--gene-limit N` | | Maximum genes displayed in auto-generated SVG (default: 20) |
 | `--species-limit N` | | Maximum species displayed in auto-generated SVG (default: 20) |
 
-If the model was trained with `--feature-normalize`, `evaluate` automatically loads `feature_normalization.txt` (searched first as a sibling of `weights.txt`, then in the parent directory for `lambda_N/weights.txt` layouts, then one level further up for `penalty_N/lambda_N/weights.txt` layouts) and applies the same column-wise transform to new data before scoring. No CLI flag is required. Models trained without normalization have no such file; evaluate then scores the data as it is, and for numeric input prints a line saying so.
+If the model was trained with `--feature-normalize`, `evaluate` automatically loads `feature_normalization.txt` (searched first as a sibling of `weights.txt`, then in the parent directory for `lambda_N/weights.txt` layouts, then one level further up for `penalty_N/lambda_N/weights.txt` layouts; a fold model `weights_fold_k.txt` uses the `feature_normalization_fold_k.txt` beside it) and applies the same column-wise transform to new data before scoring. No CLI flag is required. Models trained without normalization have no such file; evaluate then scores the data as it is, and for numeric input prints a line saying so.
 
 **Outputs** (all written next to `<output_file>` in the same directory):
 - `<output_file>` — TSV with columns: `SequenceID`, `PredictedValue`, and (only when `--hypothesis` is supplied) `TrueValue`

@@ -18,6 +18,7 @@
 #include <cmath>
 #include <chrono>
 #include <numeric>
+#include <optional>
 #include <unordered_map>
 #include <algorithm>
 #include <random>
@@ -200,6 +201,8 @@ EncodeResult encode(const EncodeOptions& opts)
     std::vector<std::string> all_stems_ordered;
     std::vector<size_t> group_var_site_counts;
     std::vector<size_t> group_feature_lengths;
+    // Set when normalization is left to train(): what --write-features applies.
+    std::optional<feature_normalize::Params> deferred_norm;
 
     auto fmt_bytes = [](uint64_t b) -> std::string {
         std::ostringstream oss;
@@ -520,8 +523,8 @@ EncodeResult encode(const EncodeOptions& opts)
             std::cout << "\nFeature normalization: mode=" << mode
                       << ", " << total_cols << " column(s)\n";
 
-            const auto norm = feature_normalize::fit(features, mode, balanced_rows);
-            feature_normalize::apply(features, norm);
+            auto norm = feature_normalize::fit(features, mode, balanced_rows);
+            if (!opts.normalize_per_fold) feature_normalize::apply(features, norm);
 
             {
                 std::ofstream nf(opts.output_dir / "feature_normalization.txt");
@@ -539,6 +542,7 @@ EncodeResult encode(const EncodeOptions& opts)
                 }
             }
             std::cout << "  -> " << (opts.output_dir / "feature_normalization.txt").string() << "\n";
+            if (opts.normalize_per_fold) deferred_norm = std::move(norm);
         }
 
         // Write alignment table (per-file, before group_table)
@@ -1086,6 +1090,10 @@ EncodeResult encode(const EncodeOptions& opts)
     // ----------------------------------------------------------------
     // 7. Write feature matrix to file if requested
     // ----------------------------------------------------------------
+    auto cell = [&](arma::uword r, arma::uword c) {
+        return deferred_norm ? feature_normalize::value(features(r, c), *deferred_norm, c)
+                             : features(r, c);
+    };
     auto write_fmat = [&](const std::string& path, bool transposed) {
         std::ofstream out(path);
         if (!out) {
@@ -1098,7 +1106,7 @@ EncodeResult encode(const EncodeOptions& opts)
             for (arma::uword r = 0; r < features.n_rows; ++r) {
                 for (arma::uword c = 0; c < features.n_cols; ++c) {
                     if (c > 0) out << ',';
-                    out << features(r, c);
+                    out << cell(r, c);
                 }
                 out << '\n';
             }
@@ -1108,7 +1116,7 @@ EncodeResult encode(const EncodeOptions& opts)
             for (arma::uword c = 0; c < features.n_cols; ++c) {
                 for (arma::uword r = 0; r < features.n_rows; ++r) {
                     if (r > 0) out << ',';
-                    out << features(r, c);
+                    out << cell(r, c);
                 }
                 out << '\n';
             }
@@ -1173,6 +1181,7 @@ EncodeResult encode(const EncodeOptions& opts)
     // ----------------------------------------------------------------
     EncodeResult result;
     result.features           = std::move(features);
+    if (deferred_norm) result.fold_normalize = opts.feature_normalize;
     result.responses          = std::move(responses);
     result.alg_table          = std::move(alg_table);
     result.seq_names          = std::move(hyp_seq_names);

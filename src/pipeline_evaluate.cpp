@@ -240,10 +240,24 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
         std::map<std::string, std::pair<double, double>> norm_params;
         std::string norm_mode;
         {
-            for (const auto& cand : run_file_candidates(weights_path, "feature_normalization.txt")) {
+            auto candidates = run_file_candidates(weights_path, "feature_normalization.txt");
+            // A cross-validation fold's model has a transform of its own, fitted
+            // without the samples it held out: weights_fold_3.txt goes with
+            // feature_normalization_fold_3.txt beside it. Fold models from 0.2.84 and
+            // earlier have only the run's, which is what they were trained with.
+            std::string tag = weights_path.stem().string();
+            if (tag.rfind("weights_fold_", 0) == 0) {
+                tag = tag.substr(7);
+                if (tag.ends_with("_grouped")) tag.resize(tag.size() - 8);
+                candidates.insert(candidates.begin(),
+                    weights_path.parent_path() / ("feature_normalization" + tag + ".txt"));
+            }
+            bool found = false;
+            for (const auto& cand : candidates) {
                 if (!fs::exists(cand)) continue;
                 std::ifstream nf(cand);
                 if (!nf) continue;
+                found = true;
                 std::string line;
                 while (std::getline(nf, line)) {
                     if (line.empty()) continue;
@@ -269,7 +283,7 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
             }
             // Numeric models are normalized unless training was told otherwise, so
             // not finding the file is worth saying: the scores depend on it.
-            if (norm_params.empty() && !is_vcf)
+            if (!found && !is_vcf)
                 std::cout << "Feature normalization: none (no feature_normalization.txt found for "
                           << weights_path.string() << ")\n";
         }

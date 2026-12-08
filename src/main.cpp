@@ -194,6 +194,8 @@ void print_help_train(const char* prog_name) {
         "                                 Default: slep for --datatype numeric, otherwise none.\n"
         "                                 Writes feature_normalization.txt to output_dir;\n"
         "                                 evaluate reads it to apply the same transform.\n"
+        "                                 With --nfolds, each fold is normalized from its own\n"
+        "                                 training samples, never the ones it holds out.\n"
         "    --write-features <path>      write encoded feature matrix to file\n"
         "    --write-features-transposed <path>  write transposed feature matrix to file\n"
         "    --max-mem <bytes>            abort if estimated feature matrix exceeds this size (default: 8589934592)\n"
@@ -770,6 +772,7 @@ int run_train(int argc, char* argv[]) {
             "--minor-column / --tiered-minor-col are not supported with --datatype vcf");
     if (enc_opts.minor_column && enc_opts.tiered_minor_col)
         throw std::runtime_error("--minor-column and --tiered-minor-col are mutually exclusive");
+    enc_opts.normalize_per_fold = train_opts.nfolds > 0;
     if (train_opts.cv_scores && train_opts.nfolds == 0)
         throw std::runtime_error("--cv-scores requires --nfolds (there are no fold models to score)");
     // Fold-selection flags do nothing without folds; refuse rather than silently
@@ -1208,6 +1211,7 @@ int run_drphylo(int argc, char* argv[]) {
             "--minor-column / --tiered-minor-col are not supported with --datatype vcf");
     if (enc_opts_base.minor_column && enc_opts_base.tiered_minor_col)
         throw std::runtime_error("--minor-column and --tiered-minor-col are mutually exclusive");
+    enc_opts_base.normalize_per_fold = train_opts_base.nfolds > 0;
     if (train_opts_base.cv_scores && train_opts_base.nfolds == 0)
         throw std::runtime_error("--cv-scores requires --nfolds (there are no fold models to score)");
     // Fold-selection flags do nothing without folds; refuse rather than silently
@@ -1477,6 +1481,7 @@ int run_aim(int argc, char* argv[]) {
             "--minor-column / --tiered-minor-col are not supported with --datatype vcf");
     if (enc_opts_base.minor_column && enc_opts_base.tiered_minor_col)
         throw std::runtime_error("--minor-column and --tiered-minor-col are mutually exclusive");
+    enc_opts_base.normalize_per_fold = train_opts_base.nfolds > 0;
     if (train_opts_base.cv_scores && train_opts_base.nfolds == 0)
         throw std::runtime_error("--cv-scores requires --nfolds (there are no fold models to score)");
     // Fold-selection flags do nothing without folds; refuse rather than silently

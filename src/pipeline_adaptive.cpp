@@ -241,6 +241,7 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
             EncodeOptions enc_combo = enc_opts;
             enc_combo.output_dir = combo_dir;
             enc_combo.max_mem    = 0;
+            enc_combo.normalize_per_fold = false;   // the exploration grid has no folds
             auto enc_result = pipeline::encode(enc_combo);
 
             // Train with 3x3 exploration grid
