@@ -124,11 +124,11 @@ void GLLogisticRFP64::writeSparseMappedWeightsToStream(std::ofstream& MappedWeig
     FeatureMap.seekg(0);
 }
 
-arma::rowvec GLLogisticRFP64::Train(const arma::mat& A,
-                                    const arma::rowvec& responses,
-                                    const arma::mat& weights,
-                                    std::map<std::string, std::string> slep_opts,
-                                    const bool intercept)
+const arma::vec& GLLogisticRFP64::Train(const arma::mat& A,
+                                        const arma::rowvec& responses,
+                                        const arma::mat& weights,
+                                        std::map<std::string, std::string> slep_opts,
+                                        const bool intercept)
 {
     this->intercept = intercept;
 
@@ -226,6 +226,15 @@ arma::rowvec GLLogisticRFP64::Train(const arma::mat& A,
         throw std::runtime_error(
             "Check opts.ind: final group end (" + std::to_string(ind_starts[k]) +
             ") must equal n (" + std::to_string(n) + ")");
+    }
+    // The in-place prox step needs ordered, disjoint groups (see eppVector.hpp).
+    for (int i = 0; i < k; i++) {
+        if (ind_starts[i + 1] < ind_starts[i]) {
+            throw std::runtime_error(
+                "Check opts.ind: group " + std::to_string(i + 1) + " ends (" +
+                std::to_string(ind_starts[i + 1]) + ") before the previous group (" +
+                std::to_string(ind_starts[i]) + ")");
+        }
     }
 
     // Per-group weights — MyESL's wrapper doesn't set gWeight, so ai_gl_logr.cpp
@@ -400,7 +409,9 @@ arma::rowvec GLLogisticRFP64::Train(const arma::mat& A,
     // ── Starting point ─────────────────────────────────────────────────────
     // init==2 → x=0, c=log(m1/m2). Other init paths currently default to the
     // same since we don't accept an externally-supplied x0.
-    std::vector<double> x(n, 0.0);
+    // x lives in `parameters`, so the result needs no final copy.
+    parameters.zeros(n);
+    double* const x = parameters.memptr();
     double c = std::log(m1 / m2);
     std::vector<double> Ax(m, 0.0);  // A * x = 0 initially
 
@@ -411,15 +422,18 @@ arma::rowvec GLLogisticRFP64::Train(const arma::mat& A,
     std::vector<double> weighty(m);
     for (size_t i = 0; i < m; i++) weighty[i] = weight[i] * y[i];
 
-    std::vector<double> xp(n, 0.0);
+    // xxp holds x - xp between iterations. During the line search it holds
+    // the previous x (xp), so no separate xp vector is kept.
     std::vector<double> Axp(m, 0.0);
     std::vector<double> xxp(n, 0.0);
     double cp = c, ccp = 0.0;
     double alphap = 0.0, alpha = 1.0;
 
     // Working vectors (reused across iterations to avoid reallocations)
-    std::vector<double> s(n), v(n), As(m), g(n), aa(m), bb(m), prob(m);
+    std::vector<double> s(n), As(m), g(n), aa(m), bb(m), prob(m);
     std::vector<double> rho_per_group(k);
+    std::vector<double> epp_scratch(
+        static_cast<size_t>(eppVector_max_group_len(ind_starts.data(), k)));
     std::vector<double> ValueL(opts_maxIter);
     std::vector<double> funVal(opts_maxIter);
     // Temporaries for matching Armadillo's 2-way split reductions:
@@ -475,29 +489,48 @@ arma::rowvec GLLogisticRFP64::Train(const arma::mat& A,
         // g = A^T * b
         matvec_t(b_vec.data(), g.data());
 
-        // Save xp, Axp, cp before the line search
-        std::memcpy(xp.data(), x.data(), n * sizeof(double));
+        // Save xp (into xxp), Axp, cp before the line search
+        std::memcpy(xxp.data(), x, n * sizeof(double));
         std::memcpy(Axp.data(), Ax.data(), m * sizeof(double));
         cp = c;
 
         // ── Line search ────────────────────────────────────────────────────
         while (true) {
-            // v = s - g/L;   c = sc - gc/L
+            // v = s - g/L (written straight into x);   c = sc - gc/L
             double invL = 1.0 / L;
-            for (size_t i = 0; i < n; i++) v[i] = s[i] - g[i] * invL;
+            for (size_t i = 0; i < n; i++) x[i] = s[i] - g[i] * invL;
             c = sc - gc / L;
 
-            // Proximal step: per-group L1/Lq projection
+            // Proximal step in place, x = prox(v): per-group L1/Lq projection
             //   rho_i = lambda / L * gWeight[i]
             for (int i = 0; i < k; i++) rho_per_group[i] = (lambda / L) * gWeight[i];
-            eppVector_inplace(x.data(), v.data(), ind_starts.data(),
-                              k, static_cast<int>(n), rho_per_group.data(), epp_q);
+            eppVector_inplace(x, x, ind_starts.data(), k,
+                              rho_per_group.data(), epp_q, epp_scratch.data());
 
-            // v = x - s (reuse v as the step direction for r_sum/l_sum)
-            for (size_t i = 0; i < n; i++) v[i] = x[i] - s[i];
+            // v^T v and v^T g for v = x - s, in one pass without storing v.
+            // Same 2-way split accumulators as dotf(v, v) / dotf(v, g).
+            double vv1 = 0, vv2 = 0, vg1 = 0, vg2 = 0;
+            {
+                size_t i, j;
+                for (i = 0, j = 1; j < n; i += 2, j += 2) {
+                    double vi = x[i] - s[i];
+                    double vj = x[j] - s[j];
+                    vv1 += vi * vi;
+                    vv2 += vj * vj;
+                    vg1 += vi * g[i];
+                    vg2 += vj * g[j];
+                }
+                if (i < n) {
+                    double vi = x[i] - s[i];
+                    vv1 += vi * vi;
+                    vg1 += vi * g[i];
+                }
+            }
+            const double vv = vv1 + vv2;
+            const double vg = vg1 + vg2;
 
             // Ax = A * x
-            matvec(x.data(), Ax.data());
+            matvec(x, Ax.data());
 
             // aa = -y * (Ax + c)
             for (size_t i = 0; i < m; i++) aa[i] = -y[i] * (Ax[i] + c);
@@ -513,9 +546,9 @@ arma::rowvec GLLogisticRFP64::Train(const arma::mat& A,
             fun_x = dotf(weight.data(), transformed.data(), m);
 
             // r_sum = (v^T v + (c - sc)^2) / 2
-            r_sum = (dotf(v.data(), v.data(), n) + std::pow(c - sc, 2)) / 2.0;
+            r_sum = (vv + std::pow(c - sc, 2)) / 2.0;
             // l_sum = fun_x - fun_s - v^T g - (c - sc) * gc
-            l_sum = fun_x - fun_s - dotf(v.data(), g.data(), n) - (c - sc) * gc;
+            l_sum = fun_x - fun_s - vg - (c - sc) * gc;
 
             if (r_sum <= 1e-20) {
                 bFlag = 1;
@@ -536,8 +569,11 @@ arma::rowvec GLLogisticRFP64::Train(const arma::mat& A,
 
         ValueL[iterStep] = L;
 
+        // tFlag 4 needs ||xp||, which is only available until xxp is updated.
+        const double norm_xp = (opts_tFlag == 4) ? norm2f(xxp.data(), n) : 0.0;
+
         // xxp = x - xp;  ccp = c - cp
-        for (size_t i = 0; i < n; i++) xxp[i] = x[i] - xp[i];
+        for (size_t i = 0; i < n; i++) xxp[i] = x[i] - xxp[i];
         ccp = c - cp;
 
         // reg_norm = sum_i gWeight[i] * ||x_i||_q
@@ -552,7 +588,7 @@ arma::rowvec GLLogisticRFP64::Train(const arma::mat& A,
             double norm_g = 0;
             if (opts_q == 2.0) {
                 // Match op_norm::vec_norm_2_direct_mem's 2-way split.
-                norm_g = norm2f(x.data() + start, glen);
+                norm_g = norm2f(x + start, glen);
             } else if (opts_q == 1.0) {
                 for (int j = start; j < end; j++) norm_g += std::abs(x[j]);
             } else if (opts_q >= 1e6) {
@@ -600,7 +636,6 @@ arma::rowvec GLLogisticRFP64::Train(const arma::mat& A,
             }
             case 4: {
                 double norm_xxp = norm2f(xxp.data(), n);
-                double norm_xp  = norm2f(xp.data(), n);
                 if (norm_xxp <= opts_tol * std::max(norm_xp, 1.0)) bFlag = 1;
                 break;
             }
@@ -613,7 +648,7 @@ arma::rowvec GLLogisticRFP64::Train(const arma::mat& A,
         // Restart (disabled by default: opts_rStartNum = opts_maxIter + 1)
         if ((iterStep + 1) % opts_rStartNum == 0) {
             alphap = 0;  alpha = 1;
-            std::memcpy(xp.data(), x.data(), n * sizeof(double));
+            // xp needs no reset: the next iteration saves x before reading it.
             std::memcpy(Axp.data(), Ax.data(), m * sizeof(double));
             std::memset(xxp.data(), 0, n * sizeof(double));
             L = L / 2;
@@ -631,10 +666,8 @@ arma::rowvec GLLogisticRFP64::Train(const arma::mat& A,
     (void)opts_init;  // init!=2 paths aren't exercised (we don't accept x0/c0)
     (void)ValueL;     // populated for parity with the Phase A reference
 
-    parameters.set_size(n);
-    std::memcpy(parameters.memptr(), x.data(), n * sizeof(double));
-
+    // x already lives in parameters.
     this->nz_gene_count = countNonZeroGenes<double>(parameters, weights);
 
-    return arma::rowvec(x.data(), n);
+    return parameters;
 }

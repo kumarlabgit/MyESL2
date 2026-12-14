@@ -5,6 +5,7 @@
 
 #include <armadillo>
 #include <cstdlib>
+#include <cstring>
 #include "epph.hpp"
 
 // Phase A arma-returning version (matches MyESL source semantics).
@@ -33,37 +34,64 @@ static inline arma::vec eppVector(arma::vec& v_in, const arma::uvec& ind, int k,
     return x_vec;
 }
 
-// Phase B raw-pointer inplace overload — writes directly into caller's x buffer.
-// ind has k+1 elements (group start/end boundaries).
+// In-place overloads used by gl_logisticr's proximal step.
+//
+// ind has k+1 elements: group i is [ind[i], ind[i+1]). The groups must be
+// ordered and disjoint (ind non-decreasing) and cover [0, n); the callers
+// check this when they build ind. x may alias v (both solvers pass the trial
+// point in x and get the projection back in place): each group's v segment
+// is copied into `scratch` before epp() writes the same x segment, and no
+// other group reads that segment.
+//
+// epp() never reads x before writing it (epp1/epp2 only write it, eppO zeroes
+// it first, eplb fills it from v before any read) and never reads c or
+// iter_step, and c0 is always 0. So every group's result depends only on its
+// v segment, rho[i] and p, and splitting the work per group gives the same
+// values as running epp() over whole-vector buffers. epp() may modify its v
+// argument (eppO flips signs and normally restores them), which now lands in
+// the scratch copy instead of the caller's buffer.
+
+// Largest group length in ind; sizes the scratch buffers below.
+static inline int eppVector_max_group_len(const int* ind, int k) {
+    int max_len = 0;
+    for (int i = 0; i < k; i++) {
+        int len = ind[i+1] - ind[i];
+        if (len > max_len) max_len = len;
+    }
+    return max_len;
+}
+
+// Double overload. scratch must hold eppVector_max_group_len(ind, k) doubles.
 static inline void eppVector_inplace(double* x, const double* v, const int* ind,
-                                     int k, int /*n*/, const double* rho, double p) {
+                                     int k, const double* rho, double p,
+                                     double* scratch) {
     int iter_step[2] = {0, 0};
     double c = 0;
     double c0 = 0;
-    // epp takes non-const double* for v; the MyESL source treats v as read-only
-    // in practice (epp1/epp2 don't mutate, eppO temporarily flips signs and restores).
-    // We cast away const here to match the C signature.
-    double* v_nc = const_cast<double*>(v);
     for (int i = 0; i < k; i++) {
         int start = ind[i];
         int len = ind[i+1] - start;
-        gl_logr_epph::epp(x + start, &c, iter_step, v_nc + start, len, rho[i], p, c0);
+        std::memcpy(scratch, v + start, static_cast<size_t>(len) * sizeof(double));
+        gl_logr_epph::epp(x + start, &c, iter_step, scratch, len, rho[i], p, c0);
     }
 }
 
-// Phase C float overload — round-trips through double since epp() is double-only.
-// The prox operator is called once per iteration so the allocation overhead is minimal.
+// Float overload. epp() is double-only, so each group's v segment is widened
+// into a group-sized double buffer and the result narrowed back into x.
+// scratch must hold 2 * eppVector_max_group_len(ind, k) doubles.
 static inline void eppVector_inplace(float* x, const float* v, const int* ind,
-                                     int k, int n, const double* rho, double p) {
-    std::vector<double> vd(n), xd(n);
-    for (int j = 0; j < n; j++) vd[j] = static_cast<double>(v[j]);
+                                     int k, const double* rho, double p,
+                                     double* scratch) {
     int iter_step[2] = {0, 0};
     double c = 0;
     double c0 = 0;
     for (int i = 0; i < k; i++) {
         int start = ind[i];
         int len = ind[i+1] - start;
-        gl_logr_epph::epp(xd.data() + start, &c, iter_step, vd.data() + start, len, rho[i], p, c0);
+        double* vd = scratch;
+        double* xd = scratch + len;
+        for (int j = 0; j < len; j++) vd[j] = static_cast<double>(v[start + j]);
+        gl_logr_epph::epp(xd, &c, iter_step, vd, len, rho[i], p, c0);
+        for (int j = 0; j < len; j++) x[start + j] = static_cast<float>(xd[j]);
     }
-    for (int j = 0; j < n; j++) x[j] = static_cast<float>(xd[j]);
 }

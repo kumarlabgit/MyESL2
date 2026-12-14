@@ -1,9 +1,10 @@
 // GLLogisticRFP32 — Phase C implementation.
 //
-// Derived from src/gl_logisticr_fp64.cpp. Per-element state vectors (x, Ax,
-// s, v, g, aa, bb, prob, weight, weighty, b_vec, y, xp, Axp, xxp) are stored
-// as std::vector<float>. Scalar accumulators (c, L, alpha, beta, sc, gc,
-// fun_s, fun_x, l_sum, r_sum, lambda) stay in double precision, matching
+// Derived from src/gl_logisticr_fp64.cpp. Per-element state vectors (Ax, s,
+// g, aa, bb, prob, weight, weighty, b_vec, y, Axp, xxp) are stored as
+// std::vector<float>; the iterate x lives in the `parameters` member. Scalar
+// accumulators (c, L, alpha, beta, sc, gc, fun_s, fun_x, l_sum, r_sum,
+// lambda) stay in double precision, matching
 // src/sg_lasso_fp32.cpp's pattern — this avoids losing precision in the
 // line-search loop while still benefiting from float bandwidth/throughput
 // on the per-element updates.
@@ -12,9 +13,9 @@
 // used by the FP64 variant). Dot products and reductions use double
 // accumulators over float inputs to limit FP32 round-off accumulation.
 //
-// The prox step calls eppVector_inplace(float*, ...) which round-trips
-// through double internally (epph.hpp's epp() is double-only — see the
-// comment on the overload in include/eppVector.hpp:56).
+// The prox step calls eppVector_inplace(float*, ...) which round-trips each
+// group through double internally (epph.hpp's epp() is double-only — see the
+// comments in include/eppVector.hpp).
 //
 // FP32 is NOT expected to match MyESL's reference binary or the FP64 variant
 // bit-for-bit. The V6 verification step checks gene-level numerical proximity
@@ -114,11 +115,11 @@ void GLLogisticRFP32::writeSparseMappedWeightsToStream(std::ofstream& MappedWeig
     FeatureMap.seekg(0);
 }
 
-arma::frowvec GLLogisticRFP32::Train(const arma::fmat& A,
-                                     const arma::frowvec& responses,
-                                     const arma::mat& weights,
-                                     std::map<std::string, std::string> slep_opts,
-                                     const bool intercept)
+const arma::fvec& GLLogisticRFP32::Train(const arma::fmat& A,
+                                         const arma::frowvec& responses,
+                                         const arma::mat& weights,
+                                         std::map<std::string, std::string> slep_opts,
+                                         const bool intercept)
 {
     this->intercept = intercept;
 
@@ -208,6 +209,15 @@ arma::frowvec GLLogisticRFP32::Train(const arma::fmat& A,
             "Check opts.ind: final group end (" + std::to_string(ind_starts[k]) +
             ") must equal n (" + std::to_string(n) + ")");
     }
+    // The in-place prox step needs ordered, disjoint groups (see eppVector.hpp).
+    for (int i = 0; i < k; i++) {
+        if (ind_starts[i + 1] < ind_starts[i]) {
+            throw std::runtime_error(
+                "Check opts.ind: group " + std::to_string(i + 1) + " ends (" +
+                std::to_string(ind_starts[i + 1]) + ") before the previous group (" +
+                std::to_string(ind_starts[i]) + ")");
+        }
+    }
 
     // Per-group weights default to 1.0 (MyESL's wrapper doesn't populate gWeight).
     std::vector<double> gWeight(k, 1.0);
@@ -232,13 +242,8 @@ arma::frowvec GLLogisticRFP32::Train(const arma::fmat& A,
     // ── Float reduction helpers with double accumulators ───────────────────
     // Summing floats in a double accumulator keeps FP32 round-off from
     // compounding across hundreds of line-search evaluations. This is the
-    // same pattern sg_lasso_fp32.cpp:387-394 uses for fun_s/fun_x.
-    auto dotf = [](const float* a, const float* b, size_t len) -> double {
-        double sum = 0;
-        for (size_t i = 0; i < len; i++) sum += static_cast<double>(a[i]) * static_cast<double>(b[i]);
-        return sum;
-    };
-
+    // same pattern sg_lasso_fp32.cpp:387-394 uses for fun_s/fun_x. The
+    // line search's two dot products are fused inline in the same form.
     auto sumf = [](const float* a, size_t len) -> double {
         double sum = 0;
         for (size_t i = 0; i < len; i++) sum += static_cast<double>(a[i]);
@@ -347,7 +352,9 @@ arma::frowvec GLLogisticRFP32::Train(const arma::fmat& A,
     }
 
     // ── Starting point ───────────────────────────────────────────────────
-    std::vector<float> x(n, 0.0f);
+    // x lives in `parameters`, so the result needs no final copy.
+    parameters.zeros(n);
+    float* const x = parameters.memptr();
     double c = std::log(m1 / m2);
     std::vector<float> Ax(m, 0.0f);
 
@@ -357,14 +364,17 @@ arma::frowvec GLLogisticRFP32::Train(const arma::fmat& A,
     std::vector<float> weighty(m);
     for (size_t i = 0; i < m; i++) weighty[i] = weight[i] * y[i];
 
-    std::vector<float> xp(n, 0.0f);
+    // xxp holds x - xp between iterations. During the line search it holds
+    // the previous x (xp), so no separate xp vector is kept.
     std::vector<float> Axp(m, 0.0f);
     std::vector<float> xxp(n, 0.0f);
     double cp = c, ccp = 0.0;
     double alphap = 0.0, alpha = 1.0;
 
-    std::vector<float> s(n), v(n), As(m), g(n), aa(m), bb(m), prob(m);
+    std::vector<float> s(n), As(m), g(n), aa(m), bb(m), prob(m);
     std::vector<double> rho_per_group(k);
+    std::vector<double> epp_scratch(
+        2 * static_cast<size_t>(eppVector_max_group_len(ind_starts.data(), k)));
     std::vector<double> ValueL(opts_maxIter);
     std::vector<double> funVal(opts_maxIter);
 
@@ -417,8 +427,8 @@ arma::frowvec GLLogisticRFP32::Train(const arma::fmat& A,
         // g = A^T * b
         matvec_t(b_vec.data(), g.data());
 
-        // Save xp, Axp, cp before the line search.
-        std::memcpy(xp.data(), x.data(), n * sizeof(float));
+        // Save xp (into xxp), Axp, cp before the line search.
+        std::memcpy(xxp.data(), x, n * sizeof(float));
         std::memcpy(Axp.data(), Ax.data(), m * sizeof(float));
         cp = c;
 
@@ -426,21 +436,29 @@ arma::frowvec GLLogisticRFP32::Train(const arma::fmat& A,
         while (true) {
             double invL = 1.0 / L;
             float invL_f = static_cast<float>(invL);
-            // v = s - g/L
-            for (size_t i = 0; i < n; i++) v[i] = s[i] - g[i] * invL_f;
+            // v = s - g/L, written straight into x
+            for (size_t i = 0; i < n; i++) x[i] = s[i] - g[i] * invL_f;
             c = sc - gc / L;
 
-            // Proximal step: per-group L1/Lq projection (float overload
-            // internally upcasts to double for epp() — see eppVector.hpp:56).
+            // Proximal step in place: x = prox(v). Per-group L1/Lq
+            // projection; the float overload upcasts each group to double
+            // for epp() — see eppVector.hpp.
             for (int i = 0; i < k; i++) rho_per_group[i] = (lambda / L) * gWeight[i];
-            eppVector_inplace(x.data(), v.data(), ind_starts.data(),
-                              k, static_cast<int>(n), rho_per_group.data(), epp_q);
+            eppVector_inplace(x, x, ind_starts.data(), k,
+                              rho_per_group.data(), epp_q, epp_scratch.data());
 
-            // v = x - s (reuse v as the step direction for r_sum/l_sum)
-            for (size_t i = 0; i < n; i++) v[i] = x[i] - s[i];
+            // v^T v and v^T g for v = x - s, in one pass without storing v.
+            // Same float difference, double products and sequential double
+            // accumulation as the former dotf(v, v) / dotf(v, g).
+            double vv = 0, vg = 0;
+            for (size_t i = 0; i < n; i++) {
+                float vi = x[i] - s[i];
+                vv += static_cast<double>(vi) * static_cast<double>(vi);
+                vg += static_cast<double>(vi) * static_cast<double>(g[i]);
+            }
 
             // Ax = A * x
-            matvec(x.data(), Ax.data());
+            matvec(x, Ax.data());
 
             // aa = -y * (Ax + c)
             float c_f = static_cast<float>(c);
@@ -462,9 +480,9 @@ arma::frowvec GLLogisticRFP32::Train(const arma::fmat& A,
             }
 
             // r_sum = (v^T v + (c - sc)^2) / 2
-            r_sum = (dotf(v.data(), v.data(), n) + std::pow(c - sc, 2)) / 2.0;
+            r_sum = (vv + std::pow(c - sc, 2)) / 2.0;
             // l_sum = fun_x - fun_s - v^T g - (c - sc) * gc
-            l_sum = fun_x - fun_s - dotf(v.data(), g.data(), n) - (c - sc) * gc;
+            l_sum = fun_x - fun_s - vg - (c - sc) * gc;
 
             if (r_sum <= 1e-20) {
                 bFlag = 1;
@@ -484,8 +502,11 @@ arma::frowvec GLLogisticRFP32::Train(const arma::fmat& A,
 
         ValueL[iterStep] = L;
 
+        // tFlag 4 needs ||xp||, which is only available until xxp is updated.
+        const double norm_xp = (opts_tFlag == 4) ? norm2f(xxp.data(), n) : 0.0;
+
         // xxp = x - xp;  ccp = c - cp
-        for (size_t i = 0; i < n; i++) xxp[i] = x[i] - xp[i];
+        for (size_t i = 0; i < n; i++) xxp[i] = x[i] - xxp[i];
         ccp = c - cp;
 
         // reg_norm = sum_i gWeight[i] * ||x_i||_q
@@ -496,7 +517,7 @@ arma::frowvec GLLogisticRFP32::Train(const arma::fmat& A,
             int glen = end - start;
             double norm_g = 0;
             if (opts_q == 2.0) {
-                norm_g = norm2f(x.data() + start, glen);
+                norm_g = norm2f(x + start, glen);
             } else if (opts_q == 1.0) {
                 for (int j = start; j < end; j++) norm_g += std::abs(static_cast<double>(x[j]));
             } else if (opts_q >= 1e6) {
@@ -544,7 +565,6 @@ arma::frowvec GLLogisticRFP32::Train(const arma::fmat& A,
             }
             case 4: {
                 double norm_xxp = norm2f(xxp.data(), n);
-                double norm_xp  = norm2f(xp.data(), n);
                 if (norm_xxp <= opts_tol * std::max(norm_xp, 1.0)) bFlag = 1;
                 break;
             }
@@ -557,7 +577,7 @@ arma::frowvec GLLogisticRFP32::Train(const arma::fmat& A,
         // Restart (disabled by default: opts_rStartNum = opts_maxIter + 1)
         if ((iterStep + 1) % opts_rStartNum == 0) {
             alphap = 0;  alpha = 1;
-            std::memcpy(xp.data(), x.data(), n * sizeof(float));
+            // xp needs no reset: the next iteration saves x before reading it.
             std::memcpy(Axp.data(), Ax.data(), m * sizeof(float));
             std::memset(xxp.data(), 0, n * sizeof(float));
             L = L / 2;
@@ -571,12 +591,8 @@ arma::frowvec GLLogisticRFP32::Train(const arma::fmat& A,
     (void)opts_init;  // init!=2 paths aren't exercised (no x0/c0 in the API)
     (void)ValueL;     // populated for parity with the FP64 reference structure
 
-    parameters.set_size(n);
-    std::memcpy(parameters.memptr(), x.data(), n * sizeof(float));
-
+    // x already lives in parameters.
     this->nz_gene_count = countNonZeroGenes<float>(parameters, weights);
 
-    static thread_local arma::frowvec x_row_ret;
-    x_row_ret = arma::frowvec(x.data(), n);
-    return x_row_ret;
+    return parameters;
 }

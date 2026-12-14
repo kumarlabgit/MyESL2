@@ -36,11 +36,12 @@ public:
                     int xval_id,
                     const bool intercept = true);
 
-    arma::frowvec Train(const arma::fmat& features,
-                        const arma::frowvec& responses,
-                        const arma::mat& weights,
-                        std::map<std::string, std::string> slep_opts,
-                        const bool intercept = true);
+    // Fits the model and returns the coefficients (same as Parameters()).
+    const arma::fvec& Train(const arma::fmat& features,
+                            const arma::frowvec& responses,
+                            const arma::mat& weights,
+                            std::map<std::string, std::string> slep_opts,
+                            const bool intercept = true);
 
     void writeModelToXMLStream(std::ofstream& XMLFile);
     void writeSparseMappedWeightsToStream(std::ofstream& MappedWeightsFile,
