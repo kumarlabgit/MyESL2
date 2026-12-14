@@ -1,5 +1,6 @@
 #include "regression.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <iterator>
 #include <stdexcept>
@@ -76,20 +77,44 @@ Field load_field(const std::string& csv_path)
         throw std::runtime_error("Failed to load field file: " + csv_path);
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 
-    // Read each entry as a number and truncate it, as the solvers did with the
-    // double row vector this replaces, so "3" and "3.0" mean column 3.
+    // Entries are separated by commas or line breaks, with optional blanks
+    // around each. Every entry must be one number: an empty entry ("3,,5", or a
+    // trailing comma) would shift every later index, so it is an error. Each
+    // number is truncated, as the solvers did with the double row vector this
+    // replaces, so "3" and "3.0" mean column 3.
     Field field;
-    const char* p   = text.c_str();
-    const char* end = p + text.size();
-    while (p < end) {
-        if (*p == ',' || *p == '\n' || *p == '\r' || *p == ' ' || *p == '\t') { ++p; continue; }
-        char* next = nullptr;
-        const double v = std::strtod(p, &next);
-        if (next == p)
-            throw std::runtime_error("Failed to load field file: " + csv_path
-                                     + " (not a number at byte " + std::to_string(p - text.c_str()) + ")");
-        field.push_back(static_cast<int32_t>(v) - 1);
-        p = next;
+    auto fail = [&](size_t line, const std::string& why) {
+        throw std::runtime_error("Failed to load field file: " + csv_path + " (line "
+                                 + std::to_string(line) + ": " + why + ")");
+    };
+    auto blank = [](char c) { return c == ' ' || c == '\t' || c == '\r'; };
+    size_t line_no = 0, pos = 0;
+    while (pos <= text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = text.size();
+        const std::string line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        ++line_no;
+        if (std::all_of(line.begin(), line.end(), blank)) continue;
+
+        size_t start = 0;
+        while (true) {
+            size_t comma = line.find(',', start);
+            if (comma == std::string::npos) comma = line.size();
+            size_t a = start, b = comma;
+            while (a < b && blank(line[a]))     ++a;
+            while (b > a && blank(line[b - 1])) --b;
+            if (a == b) fail(line_no, "empty entry");
+            const std::string tok = line.substr(a, b - a);
+            char* next = nullptr;
+            const double v = std::strtod(tok.c_str(), &next);
+            if (next != tok.c_str() + tok.size())
+                fail(line_no, "'" + (tok.size() > 24 ? tok.substr(0, 24) + "..." : tok)
+                              + "' is not a number");
+            field.push_back(static_cast<int32_t>(v) - 1);
+            if (comma == line.size()) break;
+            start = comma + 1;
+        }
     }
     if (field.empty())
         throw std::runtime_error("Failed to load field file: " + csv_path + " (empty)");
@@ -137,6 +162,14 @@ public:
                     throw std::runtime_error(
                         "field refers to column " + std::to_string(int64_t(c) + 1)
                         + " but the feature matrix has " + std::to_string(features.cols()));
+            // Group start and end (1-based) index into the field.
+            for (arma::uword g = 0; g < alg_table.n_rows && alg_table.n_cols >= 2; ++g)
+                if (alg_table(g, 0) < 1 || alg_table(g, 1) > static_cast<double>(field->size()))
+                    throw std::runtime_error(
+                        "group " + std::to_string(g + 1) + " spans field entries "
+                        + std::to_string(static_cast<int64_t>(alg_table(g, 0))) + "-"
+                        + std::to_string(static_cast<int64_t>(alg_table(g, 1)))
+                        + " but the field has " + std::to_string(field->size()));
             model_ = std::make_unique<Model>(
                 features, y(), alg_table, *field,
                 lambda_.data(), slep_opts_from(params), intercept_from(params));
