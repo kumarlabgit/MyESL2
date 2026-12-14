@@ -6,6 +6,7 @@
 #include <sstream>
 #include <iomanip>
 #include <cstring>
+#include <span>
 
 
 OLSGLassoLeastRFP32::OLSGLassoLeastRFP32(const arma::fmat& features,
@@ -107,7 +108,7 @@ void OLSGLassoLeastRFP32::writeSparseMappedWeightsToStream(std::ofstream& Mapped
 }
 
 
-arma::frowvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
+arma::fvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
                                const arma::frowvec& responses,
                                const arma::mat& weights,
                                std::map<std::string, std::string> slep_opts,
@@ -317,8 +318,9 @@ arma::frowvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
 	 }
   }
 
-  // Initial state
-  std::vector<float> x(n, 0.0f);
+  // Initial state. x is the parameters member itself, so no final copy is needed.
+  parameters.zeros(n);
+  std::span<float> x(parameters.memptr(), n);
   std::vector<float> Ax(m, 0.0f);
 
   if (opts_init != 2){
@@ -329,15 +331,16 @@ arma::frowvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
   int bFlag = 0;
   double L = 1.0;
 
-  std::vector<float> xp(n, 0.0f);
+  // xxp holds x - xp, except between the save before the line search and the
+  // difference update after it, where it holds xp (the previous x) instead.
   std::vector<float> Axp(m, 0.0f);
   std::vector<float> xxp(n, 0.0f);
 
   double alphap = 0;   double alpha = 1;
 
   double beta, fun_x, l_sum, r_sum;
-  std::vector<float> s(n), v(n), Av(m);
-  std::vector<float> As_pre(m), ATAs_pre(n), g_pre(n);
+  std::vector<float> s(n), Av(m);
+  std::vector<float> As_pre(m), g_pre(n);
   std::vector<double> ValueL(opts_maxIter);
   std::vector<double> funVal(opts_maxIter);
 
@@ -349,10 +352,12 @@ arma::frowvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
     for (size_t i = 0; i < n; i++) s[i] = x[i] + xxp[i] * (float)beta;
     for (size_t i = 0; i < m; i++) As_pre[i] = Ax[i] + (Ax[i] - Axp[i]) * (float)beta;
 
-    matvec_t(As_pre.data(), ATAs_pre.data());
-    for (size_t j = 0; j < n; j++) g_pre[j] = ATAs_pre[j] - ATy[j];
+    // g_pre = A^T * As_pre - ATy, formed in place
+    matvec_t(As_pre.data(), g_pre.data());
+    for (size_t j = 0; j < n; j++) g_pre[j] = g_pre[j] - ATy[j];
 
-    std::memcpy(xp.data(), x.data(), n * sizeof(float));
+    // Save (s has already consumed the old x - xp, so xxp is free to hold xp)
+    std::memcpy(xxp.data(), x.data(), n * sizeof(float));
     std::memcpy(Axp.data(), Ax.data(), m * sizeof(float));
 
 	if (iterStep == 0)
@@ -360,11 +365,13 @@ arma::frowvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
 	  if (estimate_l2)
 	  {
 		  float invL = (float)(1.0 / L);
-		  for (size_t i = 0; i < n; i++) v[i] = s[i] - g_pre[i] * invL;
+		  // overlapping() reads its input only before it first writes x, so the
+		  // input is rebuilt in x before each probe (same expression, same values).
 		  double l2_target, l2_low = 0, l2_high = 1;
 		  for(int i = 1; i <= 100; i = i + 1)
 		  {
-			overlapping(x.data(), gap, penalty2, v.data(), n, groupNum, (float)(lambda1/L), (float)(l2_high/L), opts_ind.memptr(), opts_field.memptr(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2);
+			for (size_t j = 0; j < n; j++) x[j] = s[j] - g_pre[j] * invL;
+			overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, (float)(lambda1/L), (float)(l2_high/L), opts_ind.memptr(), opts_field.memptr(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2);
 			float max_abs_x = 0;
 			for (size_t j = 0; j < (size_t)n; j++) { float ax = std::abs(x[j]); if (ax > max_abs_x) max_abs_x = ax; }
 			if (max_abs_x == 0)
@@ -380,7 +387,8 @@ arma::frowvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
 		  for(int i = 1; i <= 100; i = i + 1)
 		  {
 			l2_target = (l2_high + l2_low) / 2.0;
-			overlapping(x.data(), gap, penalty2, v.data(), n, groupNum, (float)(lambda1/L), (float)(l2_target/L), opts_ind.memptr(), opts_field.memptr(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2);
+			for (size_t j = 0; j < n; j++) x[j] = s[j] - g_pre[j] * invL;
+			overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, (float)(lambda1/L), (float)(l2_target/L), opts_ind.memptr(), opts_field.memptr(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2);
 			float max_abs_x = 0;
 			for (size_t j = 0; j < (size_t)n; j++) { float ax = std::abs(x[j]); if (ax > max_abs_x) max_abs_x = ax; }
 			if (max_abs_x == 0)
@@ -410,17 +418,24 @@ arma::frowvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
     while (true)
     {
       float invL = (float)(1.0 / L);
-      for (size_t i = 0; i < n; i++) v[i] = s[i] - g_pre[i] * invL;
+      // The proximal input is formed in x itself: overlapping() reads it only
+      // before it first writes x.
+      for (size_t i = 0; i < n; i++) x[i] = s[i] - g_pre[i] * invL;
 
-      overlapping(x.data(), gap, penalty2, v.data(), n, groupNum, (float)(lambda1/L), (float)(lambda2/L), opts_ind.memptr(), opts_field.memptr(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2);
+      overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, (float)(lambda1/L), (float)(lambda2/L), opts_ind.memptr(), opts_field.memptr(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2);
 
-      for (size_t i = 0; i < n; i++) v[i] = x[i] - s[i];
+      // ||x - s||^2 accumulated in one pass, without storing x - s
+      double xs_sq = 0;
+      for (size_t i = 0; i < n; i++) {
+        const float d = x[i] - s[i];
+        xs_sq += (double)d * d;
+      }
 
       matvec(x.data(), Ax.data());
 
       for (size_t i = 0; i < m; i++) Av[i] = Ax[i] - As_pre[i];
 
-      r_sum = dotf(v.data(), v.data(), n);
+      r_sum = xs_sq;
       l_sum = dotf(Av.data(), Av.data(), m);
 
       if (r_sum <= std::pow(0.1, 20))
@@ -439,7 +454,10 @@ arma::frowvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
 
     alphap = alpha;   alpha = (1 + std::pow(4 * alpha * alpha + 1.0, 0.5))/2.0;
 
-    for (size_t i = 0; i < n; i++) xxp[i] = x[i] - xp[i];
+    // xxp still holds xp here; the tFlag 4 test needs its norm.
+    double norm_xp = 0, norm_xxp;
+    if (opts_tFlag == 4) norm_xp = std::sqrt(dotf(xxp.data(), xxp.data(), n));
+    for (size_t i = 0; i < n; i++) xxp[i] = x[i] - xxp[i];
     for (size_t i = 0; i < m; i++) Av[i] = Ax[i] - y[i];
 
     ValueL[iterStep] = L;
@@ -449,7 +467,6 @@ arma::frowvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
     funVal[iterStep] = dotf(Av.data(), Av.data(), m) / 2.0 + lambda1 * l1_norm + lambda2 * penalty2[0];
 
     if (bFlag) {break;}
-    double norm_xp, norm_xxp;
     norm_xxp = std::sqrt(dotf(xxp.data(), xxp.data(), n));
 
     switch (opts_tFlag)
@@ -486,7 +503,6 @@ arma::frowvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
 	    }
 	    break;
 	  case 4:
-	    norm_xp = std::sqrt(dotf(xp.data(), xp.data(), n));
 	    norm_xxp = std::sqrt(dotf(xxp.data(), xxp.data(), n));
 	    if (norm_xxp <= opts_tol * std::max(norm_xp, 1.0))
 	    {
@@ -505,7 +521,6 @@ arma::frowvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
 	if ((iterStep + 1) % opts_rStartNum == 0)
 	{
 	  alphap = 0;   alpha = 1;
-	  std::memcpy(xp.data(), x.data(), n * sizeof(float));
 	  std::memcpy(Axp.data(), Ax.data(), m * sizeof(float));
 	  std::fill(xxp.begin(), xxp.end(), 0.0f);
 	  L = L/2;
@@ -514,16 +529,11 @@ arma::frowvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
 
   this->intercept_value = 0;
 
-  parameters.set_size(n);
-  std::memcpy(parameters.memptr(), x.data(), n * sizeof(float));
-
   free(gap);
 
   this->nz_gene_count = countNonZeroGenes(parameters, weights, opts_field);
 
-  static thread_local arma::frowvec x_row_ret;
-  x_row_ret = arma::frowvec(x.data(), n);
-  return x_row_ret;
+  return parameters;
 }
 
 
