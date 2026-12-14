@@ -12,6 +12,7 @@
 // FP32 variant.
 
 #include <armadillo>
+#include "feature_matrix.hpp"
 #include <fstream>
 #include <map>
 #include <stdexcept>
@@ -19,24 +20,15 @@
 
 class GLLogisticRFP64 {
 public:
-    GLLogisticRFP64(const arma::mat& features,
+    GLLogisticRFP64(const fm::FeatureMatrix& features,
                     const arma::rowvec& responses,
                     const arma::mat& weights,
                     double* lambda,
                     std::map<std::string, std::string> slep_opts,
-                    const bool intercept = true);
-
-    GLLogisticRFP64(const arma::mat& features,
-                    const arma::rowvec& responses,
-                    const arma::mat& weights,
-                    double* lambda,
-                    std::map<std::string, std::string> slep_opts,
-                    const arma::rowvec& xval_idxs,
-                    int xval_id,
                     const bool intercept = true);
 
     // Fits the model and returns the coefficients (same as Parameters()).
-    const arma::vec& Train(const arma::mat& features,
+    const arma::vec& Train(const fm::FeatureMatrix& features,
                            const arma::rowvec& responses,
                            const arma::mat& weights,
                            std::map<std::string, std::string> slep_opts,

@@ -1,6 +1,9 @@
 #include "regression.hpp"
 
+#include <cstdlib>
+#include <iterator>
 #include <stdexcept>
+#include <type_traits>
 
 // These headers have no include guards, so they are included only here.
 #include <map>
@@ -57,48 +60,92 @@ static bool intercept_from(const std::map<std::string, std::string>& params)
     return (it == params.end() || it->second != "false");
 }
 
-static arma::rowvec load_field(const std::map<std::string, std::string>& params)
+// ---- Field ------------------------------------------------------------------
+
+bool method_uses_field(const std::string& method)
+{
+    const std::string m = resolve_method_alias(method);
+    return m == "olsg_lasso_logisticr" || m == "olsg_lasso_leastr"
+        || m == "ol_sg_lasso_logisticr" || m == "ol_sg_lasso_leastr";
+}
+
+Field load_field(const std::string& csv_path)
+{
+    std::ifstream in(csv_path, std::ios::binary);
+    if (!in)
+        throw std::runtime_error("Failed to load field file: " + csv_path);
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    // Read each entry as a number and truncate it, as the solvers did with the
+    // double row vector this replaces, so "3" and "3.0" mean column 3.
+    Field field;
+    const char* p   = text.c_str();
+    const char* end = p + text.size();
+    while (p < end) {
+        if (*p == ',' || *p == '\n' || *p == '\r' || *p == ' ' || *p == '\t') { ++p; continue; }
+        char* next = nullptr;
+        const double v = std::strtod(p, &next);
+        if (next == p)
+            throw std::runtime_error("Failed to load field file: " + csv_path
+                                     + " (not a number at byte " + std::to_string(p - text.c_str()) + ")");
+        field.push_back(static_cast<int32_t>(v) - 1);
+        p = next;
+    }
+    if (field.empty())
+        throw std::runtime_error("Failed to load field file: " + csv_path + " (empty)");
+    return field;
+}
+
+static Field load_field(const std::map<std::string, std::string>& params)
 {
     auto it = params.find("field");
     if (it == params.end())
         throw std::runtime_error(
             "This method requires a 'field' parameter (path to feature-group index CSV)");
-    arma::rowvec field;
-    if (!field.load(it->second, arma::csv_ascii))
-        throw std::runtime_error("Failed to load field file: " + it->second);
-    return field;
+    return load_field(it->second);
 }
 
-// ---- SGLassoLogisticRFP32 wrapper ----------------------------------------------------
+// ---- Wrapper ----------------------------------------------------------------
+//
+// One wrapper for every solver class. FP64 solvers take double responses; the
+// overlapping solvers also take the field. The matrix is passed through as is:
+// the caller builds it in the run's precision once, instead of every call
+// converting its own copy.
 
-class SGLassoLogisticRFP32Wrapper : public RegressionAnalysis {
-    std::array<double, 2>       lambda_;
-    std::unique_ptr<SGLassoLogisticRFP32> model_;
+template <class Model, bool FP64, bool UsesField>
+class Wrapper final : public RegressionAnalysis {
+    std::array<double, 2>  lambda_;
+    std::unique_ptr<Model> model_;
 public:
-    SGLassoLogisticRFP32Wrapper(const arma::fmat&                          features,
-                       const arma::frowvec&                       responses,
-                       const arma::mat&                           alg_table,
-                       const std::map<std::string, std::string>&  params,
-                       const std::array<double, 2>&               lambda)
-        : lambda_(lambda),
-          model_(std::make_unique<SGLassoLogisticRFP32>(
-              features, responses, alg_table,
-              lambda_.data(), slep_opts_from(params), intercept_from(params)))
-    {}
-
-    SGLassoLogisticRFP32Wrapper(const arma::fmat&                          features,
-                       const arma::frowvec&                       responses,
-                       const arma::mat&                           alg_table,
-                       const std::map<std::string, std::string>&  params,
-                       const std::array<double, 2>&               lambda,
-                       const arma::rowvec&                        xval_idxs,
-                       int                                        xval_id)
-        : lambda_(lambda),
-          model_(std::make_unique<SGLassoLogisticRFP32>(
-              features, responses, alg_table,
-              lambda_.data(), slep_opts_from(params), xval_idxs, xval_id,
-              intercept_from(params)))
-    {}
+    Wrapper(const fm::FeatureMatrix&                  features,
+            const arma::frowvec&                      responses,
+            const arma::mat&                          alg_table,
+            const std::map<std::string, std::string>& params,
+            const std::array<double, 2>&              lambda,
+            const Field*                              field)
+        : lambda_(lambda)
+    {
+        auto y = [&]() {
+            if constexpr (FP64) return arma::conv_to<arma::rowvec>::from(responses);
+            else                return arma::frowvec(responses);
+        };
+        if constexpr (UsesField) {
+            Field loaded;
+            if (!field) { loaded = load_field(params); field = &loaded; }
+            for (int32_t c : *field)
+                if (c < 0 || static_cast<uint64_t>(c) >= features.cols())
+                    throw std::runtime_error(
+                        "field refers to column " + std::to_string(int64_t(c) + 1)
+                        + " but the feature matrix has " + std::to_string(features.cols()));
+            model_ = std::make_unique<Model>(
+                features, y(), alg_table, *field,
+                lambda_.data(), slep_opts_from(params), intercept_from(params));
+        } else {
+            model_ = std::make_unique<Model>(
+                features, y(), alg_table,
+                lambda_.data(), slep_opts_from(params), intercept_from(params));
+        }
+    }
 
     void writeSparseMappedWeightsToStream(std::ofstream& out,
                                           std::ifstream& map_in) override
@@ -107,632 +154,8 @@ public:
     }
 
     arma::vec getParameters() const override {
-        return arma::conv_to<arma::vec>::from(model_->Parameters());
-    }
-    double getInterceptValue() const override {
-        return model_->InterceptValue();
-    }
-};
-
-// ---- SGLassoLogisticRFP64 wrapper ----------------------------------------------------
-
-class SGLassoLogisticRFP64Wrapper : public RegressionAnalysis {
-    std::array<double, 2>       lambda_;
-    std::unique_ptr<SGLassoLogisticRFP64> model_;
-public:
-    SGLassoLogisticRFP64Wrapper(const arma::fmat&                          features,
-                       const arma::frowvec&                       responses,
-                       const arma::mat&                           alg_table,
-                       const std::map<std::string, std::string>&  params,
-                       const std::array<double, 2>&               lambda)
-        : lambda_(lambda),
-          model_(std::make_unique<SGLassoLogisticRFP64>(
-              arma::conv_to<arma::mat>::from(features),
-              arma::conv_to<arma::rowvec>::from(responses),
-              alg_table,
-              lambda_.data(), slep_opts_from(params), intercept_from(params)))
-    {}
-
-    SGLassoLogisticRFP64Wrapper(const arma::fmat&                          features,
-                       const arma::frowvec&                       responses,
-                       const arma::mat&                           alg_table,
-                       const std::map<std::string, std::string>&  params,
-                       const std::array<double, 2>&               lambda,
-                       const arma::rowvec&                        xval_idxs,
-                       int                                        xval_id)
-        : lambda_(lambda),
-          model_(std::make_unique<SGLassoLogisticRFP64>(
-              arma::conv_to<arma::mat>::from(features),
-              arma::conv_to<arma::rowvec>::from(responses),
-              alg_table,
-              lambda_.data(), slep_opts_from(params), xval_idxs, xval_id,
-              intercept_from(params)))
-    {}
-
-    void writeSparseMappedWeightsToStream(std::ofstream& out,
-                                          std::ifstream& map_in) override
-    {
-        model_->writeSparseMappedWeightsToStream(out, map_in);
-    }
-
-    arma::vec getParameters() const override {
-        return model_->Parameters();
-    }
-    double getInterceptValue() const override {
-        return model_->InterceptValue();
-    }
-};
-
-// ---- SGLassoLeastRFP32 wrapper ----------------------------------------------
-
-class SGLassoLeastRFP32Wrapper : public RegressionAnalysis {
-    std::array<double, 2>             lambda_;
-    std::unique_ptr<SGLassoLeastRFP32> model_;
-public:
-    SGLassoLeastRFP32Wrapper(const arma::fmat&                          features,
-                              const arma::frowvec&                       responses,
-                              const arma::mat&                           alg_table,
-                              const std::map<std::string, std::string>&  params,
-                              const std::array<double, 2>&               lambda)
-        : lambda_(lambda),
-          model_(std::make_unique<SGLassoLeastRFP32>(
-              features, responses, alg_table,
-              lambda_.data(), slep_opts_from(params), intercept_from(params)))
-    {}
-
-    SGLassoLeastRFP32Wrapper(const arma::fmat&                          features,
-                              const arma::frowvec&                       responses,
-                              const arma::mat&                           alg_table,
-                              const std::map<std::string, std::string>&  params,
-                              const std::array<double, 2>&               lambda,
-                              const arma::rowvec&                        xval_idxs,
-                              int                                        xval_id)
-        : lambda_(lambda),
-          model_(std::make_unique<SGLassoLeastRFP32>(
-              features, responses, alg_table,
-              lambda_.data(), slep_opts_from(params), xval_idxs, xval_id,
-              intercept_from(params)))
-    {}
-
-    void writeSparseMappedWeightsToStream(std::ofstream& out,
-                                          std::ifstream& map_in) override
-    {
-        model_->writeSparseMappedWeightsToStream(out, map_in);
-    }
-
-    arma::vec getParameters() const override {
-        return arma::conv_to<arma::vec>::from(model_->Parameters());
-    }
-    double getInterceptValue() const override {
-        return model_->InterceptValue();
-    }
-};
-
-// ---- SGLassoLeastRFP64 wrapper ----------------------------------------------
-
-class SGLassoLeastRFP64Wrapper : public RegressionAnalysis {
-    std::array<double, 2>             lambda_;
-    std::unique_ptr<SGLassoLeastRFP64> model_;
-public:
-    SGLassoLeastRFP64Wrapper(const arma::fmat&                          features,
-                              const arma::frowvec&                       responses,
-                              const arma::mat&                           alg_table,
-                              const std::map<std::string, std::string>&  params,
-                              const std::array<double, 2>&               lambda)
-        : lambda_(lambda),
-          model_(std::make_unique<SGLassoLeastRFP64>(
-              arma::conv_to<arma::mat>::from(features),
-              arma::conv_to<arma::rowvec>::from(responses),
-              alg_table,
-              lambda_.data(), slep_opts_from(params), intercept_from(params)))
-    {}
-
-    SGLassoLeastRFP64Wrapper(const arma::fmat&                          features,
-                              const arma::frowvec&                       responses,
-                              const arma::mat&                           alg_table,
-                              const std::map<std::string, std::string>&  params,
-                              const std::array<double, 2>&               lambda,
-                              const arma::rowvec&                        xval_idxs,
-                              int                                        xval_id)
-        : lambda_(lambda),
-          model_(std::make_unique<SGLassoLeastRFP64>(
-              arma::conv_to<arma::mat>::from(features),
-              arma::conv_to<arma::rowvec>::from(responses),
-              alg_table,
-              lambda_.data(), slep_opts_from(params), xval_idxs, xval_id,
-              intercept_from(params)))
-    {}
-
-    void writeSparseMappedWeightsToStream(std::ofstream& out,
-                                          std::ifstream& map_in) override
-    {
-        model_->writeSparseMappedWeightsToStream(out, map_in);
-    }
-
-    arma::vec getParameters() const override {
-        return model_->Parameters();
-    }
-    double getInterceptValue() const override {
-        return model_->InterceptValue();
-    }
-};
-
-// ---- OLSGLassoLeastRFP32 wrapper --------------------------------------------
-
-class OLSGLassoLeastRFP32Wrapper : public RegressionAnalysis {
-    std::array<double, 2>               lambda_;
-    std::unique_ptr<OLSGLassoLeastRFP32> model_;
-public:
-    OLSGLassoLeastRFP32Wrapper(const arma::fmat&                          features,
-                                const arma::frowvec&                       responses,
-                                const arma::mat&                           alg_table,
-                                const std::map<std::string, std::string>&  params,
-                                const std::array<double, 2>&               lambda)
-        : lambda_(lambda),
-          model_(std::make_unique<OLSGLassoLeastRFP32>(
-              features, responses,
-              alg_table, load_field(params),
-              lambda_.data(), slep_opts_from(params), intercept_from(params)))
-    {}
-
-    OLSGLassoLeastRFP32Wrapper(const arma::fmat&                          features,
-                                const arma::frowvec&                       responses,
-                                const arma::mat&                           alg_table,
-                                const std::map<std::string, std::string>&  params,
-                                const std::array<double, 2>&               lambda,
-                                const arma::rowvec&                        xval_idxs,
-                                int                                        xval_id)
-        : lambda_(lambda),
-          model_(std::make_unique<OLSGLassoLeastRFP32>(
-              features, responses,
-              alg_table, load_field(params),
-              lambda_.data(), slep_opts_from(params), xval_idxs, xval_id,
-              intercept_from(params)))
-    {}
-
-    void writeSparseMappedWeightsToStream(std::ofstream& out,
-                                          std::ifstream& map_in) override
-    {
-        model_->writeSparseMappedWeightsToStream(out, map_in);
-    }
-
-    arma::vec getParameters() const override {
-        return arma::conv_to<arma::vec>::from(model_->Parameters());
-    }
-    double getInterceptValue() const override {
-        return model_->InterceptValue();
-    }
-};
-
-// ---- OLSGLassoLeastRFP64 wrapper --------------------------------------------
-
-class OLSGLassoLeastRFP64Wrapper : public RegressionAnalysis {
-    std::array<double, 2>               lambda_;
-    std::unique_ptr<OLSGLassoLeastRFP64> model_;
-public:
-    OLSGLassoLeastRFP64Wrapper(const arma::fmat&                          features,
-                                const arma::frowvec&                       responses,
-                                const arma::mat&                           alg_table,
-                                const std::map<std::string, std::string>&  params,
-                                const std::array<double, 2>&               lambda)
-        : lambda_(lambda),
-          model_(std::make_unique<OLSGLassoLeastRFP64>(
-              arma::conv_to<arma::mat>::from(features),
-              arma::conv_to<arma::rowvec>::from(responses),
-              alg_table, load_field(params),
-              lambda_.data(), slep_opts_from(params), intercept_from(params)))
-    {}
-
-    OLSGLassoLeastRFP64Wrapper(const arma::fmat&                          features,
-                                const arma::frowvec&                       responses,
-                                const arma::mat&                           alg_table,
-                                const std::map<std::string, std::string>&  params,
-                                const std::array<double, 2>&               lambda,
-                                const arma::rowvec&                        xval_idxs,
-                                int                                        xval_id)
-        : lambda_(lambda),
-          model_(std::make_unique<OLSGLassoLeastRFP64>(
-              arma::conv_to<arma::mat>::from(features),
-              arma::conv_to<arma::rowvec>::from(responses),
-              alg_table, load_field(params),
-              lambda_.data(), slep_opts_from(params), xval_idxs, xval_id,
-              intercept_from(params)))
-    {}
-
-    void writeSparseMappedWeightsToStream(std::ofstream& out,
-                                          std::ifstream& map_in) override
-    {
-        model_->writeSparseMappedWeightsToStream(out, map_in);
-    }
-
-    arma::vec getParameters() const override {
-        return model_->Parameters();
-    }
-    double getInterceptValue() const override {
-        return model_->InterceptValue();
-    }
-};
-
-// ---- OLSGLassoLogisticRFP32 wrapper -----------------------------------------
-
-class OLSGLassoLogisticRFP32Wrapper : public RegressionAnalysis {
-    std::array<double, 2>                  lambda_;
-    std::unique_ptr<OLSGLassoLogisticRFP32> model_;
-public:
-    OLSGLassoLogisticRFP32Wrapper(const arma::fmat&                          features,
-                                   const arma::frowvec&                       responses,
-                                   const arma::mat&                           alg_table,
-                                   const std::map<std::string, std::string>&  params,
-                                   const std::array<double, 2>&               lambda)
-        : lambda_(lambda),
-          model_(std::make_unique<OLSGLassoLogisticRFP32>(
-              features, responses,
-              alg_table, load_field(params),
-              lambda_.data(), slep_opts_from(params), intercept_from(params)))
-    {}
-
-    OLSGLassoLogisticRFP32Wrapper(const arma::fmat&                          features,
-                                   const arma::frowvec&                       responses,
-                                   const arma::mat&                           alg_table,
-                                   const std::map<std::string, std::string>&  params,
-                                   const std::array<double, 2>&               lambda,
-                                   const arma::rowvec&                        xval_idxs,
-                                   int                                        xval_id)
-        : lambda_(lambda),
-          model_(std::make_unique<OLSGLassoLogisticRFP32>(
-              features, responses,
-              alg_table, load_field(params),
-              lambda_.data(), slep_opts_from(params), xval_idxs, xval_id,
-              intercept_from(params)))
-    {}
-
-    void writeSparseMappedWeightsToStream(std::ofstream& out,
-                                          std::ifstream& map_in) override
-    {
-        model_->writeSparseMappedWeightsToStream(out, map_in);
-    }
-
-    arma::vec getParameters() const override {
-        return arma::conv_to<arma::vec>::from(model_->Parameters());
-    }
-    double getInterceptValue() const override {
-        return model_->InterceptValue();
-    }
-};
-
-// ---- OLSGLassoLogisticRFP64 wrapper -----------------------------------------
-
-class OLSGLassoLogisticRFP64Wrapper : public RegressionAnalysis {
-    std::array<double, 2>                  lambda_;
-    std::unique_ptr<OLSGLassoLogisticRFP64> model_;
-public:
-    OLSGLassoLogisticRFP64Wrapper(const arma::fmat&                          features,
-                                   const arma::frowvec&                       responses,
-                                   const arma::mat&                           alg_table,
-                                   const std::map<std::string, std::string>&  params,
-                                   const std::array<double, 2>&               lambda)
-        : lambda_(lambda),
-          model_(std::make_unique<OLSGLassoLogisticRFP64>(
-              arma::conv_to<arma::mat>::from(features),
-              arma::conv_to<arma::rowvec>::from(responses),
-              alg_table, load_field(params),
-              lambda_.data(), slep_opts_from(params), intercept_from(params)))
-    {}
-
-    OLSGLassoLogisticRFP64Wrapper(const arma::fmat&                          features,
-                                   const arma::frowvec&                       responses,
-                                   const arma::mat&                           alg_table,
-                                   const std::map<std::string, std::string>&  params,
-                                   const std::array<double, 2>&               lambda,
-                                   const arma::rowvec&                        xval_idxs,
-                                   int                                        xval_id)
-        : lambda_(lambda),
-          model_(std::make_unique<OLSGLassoLogisticRFP64>(
-              arma::conv_to<arma::mat>::from(features),
-              arma::conv_to<arma::rowvec>::from(responses),
-              alg_table, load_field(params),
-              lambda_.data(), slep_opts_from(params), xval_idxs, xval_id,
-              intercept_from(params)))
-    {}
-
-    void writeSparseMappedWeightsToStream(std::ofstream& out,
-                                          std::ifstream& map_in) override
-    {
-        model_->writeSparseMappedWeightsToStream(out, map_in);
-    }
-
-    arma::vec getParameters() const override {
-        return model_->Parameters();
-    }
-    double getInterceptValue() const override {
-        return model_->InterceptValue();
-    }
-};
-
-// ---- OLSGLassoLogisticRvFP32 wrapper (virtual-expansion overlapping) ------------------
-
-class OLSGLassoLogisticRvFP32Wrapper : public RegressionAnalysis {
-    std::array<double, 2>          lambda_;
-    std::unique_ptr<OLSGLassoLogisticRvFP32> model_;
-public:
-    OLSGLassoLogisticRvFP32Wrapper(const arma::fmat&                          features,
-                          const arma::frowvec&                       responses,
-                          const arma::mat&                           alg_table,
-                          const std::map<std::string, std::string>&  params,
-                          const std::array<double, 2>&               lambda)
-        : lambda_(lambda),
-          model_(std::make_unique<OLSGLassoLogisticRvFP32>(
-              features, responses,
-              alg_table, load_field(params),
-              lambda_.data(), slep_opts_from(params),
-              intercept_from(params)))
-    {}
-
-    OLSGLassoLogisticRvFP32Wrapper(const arma::fmat&                          features,
-                          const arma::frowvec&                       responses,
-                          const arma::mat&                           alg_table,
-                          const std::map<std::string, std::string>&  params,
-                          const std::array<double, 2>&               lambda,
-                          const arma::rowvec&                        xval_idxs,
-                          int                                        xval_id)
-        : lambda_(lambda),
-          model_(std::make_unique<OLSGLassoLogisticRvFP32>(
-              features, responses,
-              alg_table, load_field(params),
-              lambda_.data(), slep_opts_from(params), xval_idxs, xval_id,
-              intercept_from(params)))
-    {}
-
-    void writeSparseMappedWeightsToStream(std::ofstream& out,
-                                          std::ifstream& map_in) override
-    {
-        model_->writeSparseMappedWeightsToStream(out, map_in);
-    }
-
-    arma::vec getParameters() const override {
-        return arma::conv_to<arma::vec>::from(model_->Parameters());
-    }
-    double getInterceptValue() const override {
-        return model_->InterceptValue();
-    }
-};
-
-// ---- OLSGLassoLogisticRvFP64 wrapper (virtual-expansion overlapping) ------------------
-
-class OLSGLassoLogisticRvFP64Wrapper : public RegressionAnalysis {
-    std::array<double, 2>          lambda_;
-    std::unique_ptr<OLSGLassoLogisticRvFP64> model_;
-public:
-    OLSGLassoLogisticRvFP64Wrapper(const arma::fmat&                          features,
-                          const arma::frowvec&                       responses,
-                          const arma::mat&                           alg_table,
-                          const std::map<std::string, std::string>&  params,
-                          const std::array<double, 2>&               lambda)
-        : lambda_(lambda),
-          model_(std::make_unique<OLSGLassoLogisticRvFP64>(
-              arma::conv_to<arma::mat>::from(features),
-              arma::conv_to<arma::rowvec>::from(responses),
-              alg_table, load_field(params),
-              lambda_.data(), slep_opts_from(params),
-              intercept_from(params)))
-    {}
-
-    OLSGLassoLogisticRvFP64Wrapper(const arma::fmat&                          features,
-                          const arma::frowvec&                       responses,
-                          const arma::mat&                           alg_table,
-                          const std::map<std::string, std::string>&  params,
-                          const std::array<double, 2>&               lambda,
-                          const arma::rowvec&                        xval_idxs,
-                          int                                        xval_id)
-        : lambda_(lambda),
-          model_(std::make_unique<OLSGLassoLogisticRvFP64>(
-              arma::conv_to<arma::mat>::from(features),
-              arma::conv_to<arma::rowvec>::from(responses),
-              alg_table, load_field(params),
-              lambda_.data(), slep_opts_from(params), xval_idxs, xval_id,
-              intercept_from(params)))
-    {}
-
-    void writeSparseMappedWeightsToStream(std::ofstream& out,
-                                          std::ifstream& map_in) override
-    {
-        model_->writeSparseMappedWeightsToStream(out, map_in);
-    }
-
-    arma::vec getParameters() const override {
-        return model_->Parameters();
-    }
-    double getInterceptValue() const override {
-        return model_->InterceptValue();
-    }
-};
-
-// ---- OLSGLassoLeastRvFP32 wrapper (virtual-expansion overlapping leastr) ----
-
-class OLSGLassoLeastRvFP32Wrapper : public RegressionAnalysis {
-    std::array<double, 2>                  lambda_;
-    std::unique_ptr<OLSGLassoLeastRvFP32>  model_;
-public:
-    OLSGLassoLeastRvFP32Wrapper(const arma::fmat&                          features,
-                                 const arma::frowvec&                       responses,
-                                 const arma::mat&                           alg_table,
-                                 const std::map<std::string, std::string>&  params,
-                                 const std::array<double, 2>&               lambda)
-        : lambda_(lambda),
-          model_(std::make_unique<OLSGLassoLeastRvFP32>(
-              features, responses,
-              alg_table, load_field(params),
-              lambda_.data(), slep_opts_from(params),
-              intercept_from(params)))
-    {}
-
-    OLSGLassoLeastRvFP32Wrapper(const arma::fmat&                          features,
-                                 const arma::frowvec&                       responses,
-                                 const arma::mat&                           alg_table,
-                                 const std::map<std::string, std::string>&  params,
-                                 const std::array<double, 2>&               lambda,
-                                 const arma::rowvec&                        xval_idxs,
-                                 int                                        xval_id)
-        : lambda_(lambda),
-          model_(std::make_unique<OLSGLassoLeastRvFP32>(
-              features, responses,
-              alg_table, load_field(params),
-              lambda_.data(), slep_opts_from(params), xval_idxs, xval_id,
-              intercept_from(params)))
-    {}
-
-    void writeSparseMappedWeightsToStream(std::ofstream& out,
-                                          std::ifstream& map_in) override
-    {
-        model_->writeSparseMappedWeightsToStream(out, map_in);
-    }
-
-    arma::vec getParameters() const override {
-        return arma::conv_to<arma::vec>::from(model_->Parameters());
-    }
-    double getInterceptValue() const override {
-        return model_->InterceptValue();
-    }
-};
-
-// ---- OLSGLassoLeastRvFP64 wrapper (virtual-expansion overlapping leastr) ----
-
-class OLSGLassoLeastRvFP64Wrapper : public RegressionAnalysis {
-    std::array<double, 2>                  lambda_;
-    std::unique_ptr<OLSGLassoLeastRvFP64>  model_;
-public:
-    OLSGLassoLeastRvFP64Wrapper(const arma::fmat&                          features,
-                                 const arma::frowvec&                       responses,
-                                 const arma::mat&                           alg_table,
-                                 const std::map<std::string, std::string>&  params,
-                                 const std::array<double, 2>&               lambda)
-        : lambda_(lambda),
-          model_(std::make_unique<OLSGLassoLeastRvFP64>(
-              arma::conv_to<arma::mat>::from(features),
-              arma::conv_to<arma::rowvec>::from(responses),
-              alg_table, load_field(params),
-              lambda_.data(), slep_opts_from(params),
-              intercept_from(params)))
-    {}
-
-    OLSGLassoLeastRvFP64Wrapper(const arma::fmat&                          features,
-                                 const arma::frowvec&                       responses,
-                                 const arma::mat&                           alg_table,
-                                 const std::map<std::string, std::string>&  params,
-                                 const std::array<double, 2>&               lambda,
-                                 const arma::rowvec&                        xval_idxs,
-                                 int                                        xval_id)
-        : lambda_(lambda),
-          model_(std::make_unique<OLSGLassoLeastRvFP64>(
-              arma::conv_to<arma::mat>::from(features),
-              arma::conv_to<arma::rowvec>::from(responses),
-              alg_table, load_field(params),
-              lambda_.data(), slep_opts_from(params), xval_idxs, xval_id,
-              intercept_from(params)))
-    {}
-
-    void writeSparseMappedWeightsToStream(std::ofstream& out,
-                                          std::ifstream& map_in) override
-    {
-        model_->writeSparseMappedWeightsToStream(out, map_in);
-    }
-
-    arma::vec getParameters() const override {
-        return model_->Parameters();
-    }
-    double getInterceptValue() const override {
-        return model_->InterceptValue();
-    }
-};
-
-// ---- GLLogisticRFP32 wrapper ------------------------------------------------
-
-class GLLogisticRFP32Wrapper : public RegressionAnalysis {
-    std::array<double, 2>            lambda_;
-    std::unique_ptr<GLLogisticRFP32> model_;
-public:
-    GLLogisticRFP32Wrapper(const arma::fmat&                          features,
-                           const arma::frowvec&                       responses,
-                           const arma::mat&                           alg_table,
-                           const std::map<std::string, std::string>&  params,
-                           const std::array<double, 2>&               lambda)
-        : lambda_(lambda),
-          model_(std::make_unique<GLLogisticRFP32>(
-              features, responses, alg_table,
-              lambda_.data(), slep_opts_from(params), intercept_from(params)))
-    {}
-
-    GLLogisticRFP32Wrapper(const arma::fmat&                          features,
-                           const arma::frowvec&                       responses,
-                           const arma::mat&                           alg_table,
-                           const std::map<std::string, std::string>&  params,
-                           const std::array<double, 2>&               lambda,
-                           const arma::rowvec&                        xval_idxs,
-                           int                                        xval_id)
-        : lambda_(lambda),
-          model_(std::make_unique<GLLogisticRFP32>(
-              features, responses, alg_table,
-              lambda_.data(), slep_opts_from(params), xval_idxs, xval_id,
-              intercept_from(params)))
-    {}
-
-    void writeSparseMappedWeightsToStream(std::ofstream& out,
-                                          std::ifstream& map_in) override
-    {
-        model_->writeSparseMappedWeightsToStream(out, map_in);
-    }
-
-    arma::vec getParameters() const override {
-        return arma::conv_to<arma::vec>::from(model_->Parameters());
-    }
-    double getInterceptValue() const override {
-        return model_->InterceptValue();
-    }
-};
-
-// ---- GLLogisticRFP64 wrapper ------------------------------------------------
-
-class GLLogisticRFP64Wrapper : public RegressionAnalysis {
-    std::array<double, 2>            lambda_;
-    std::unique_ptr<GLLogisticRFP64> model_;
-public:
-    GLLogisticRFP64Wrapper(const arma::fmat&                          features,
-                           const arma::frowvec&                       responses,
-                           const arma::mat&                           alg_table,
-                           const std::map<std::string, std::string>&  params,
-                           const std::array<double, 2>&               lambda)
-        : lambda_(lambda),
-          model_(std::make_unique<GLLogisticRFP64>(
-              arma::conv_to<arma::mat>::from(features),
-              arma::conv_to<arma::rowvec>::from(responses),
-              alg_table,
-              lambda_.data(), slep_opts_from(params), intercept_from(params)))
-    {}
-
-    GLLogisticRFP64Wrapper(const arma::fmat&                          features,
-                           const arma::frowvec&                       responses,
-                           const arma::mat&                           alg_table,
-                           const std::map<std::string, std::string>&  params,
-                           const std::array<double, 2>&               lambda,
-                           const arma::rowvec&                        xval_idxs,
-                           int                                        xval_id)
-        : lambda_(lambda),
-          model_(std::make_unique<GLLogisticRFP64>(
-              arma::conv_to<arma::mat>::from(features),
-              arma::conv_to<arma::rowvec>::from(responses),
-              alg_table,
-              lambda_.data(), slep_opts_from(params), xval_idxs, xval_id,
-              intercept_from(params)))
-    {}
-
-    void writeSparseMappedWeightsToStream(std::ofstream& out,
-                                          std::ifstream& map_in) override
-    {
-        model_->writeSparseMappedWeightsToStream(out, map_in);
-    }
-
-    arma::vec getParameters() const override {
-        return model_->Parameters();
+        if constexpr (FP64) return model_->Parameters();
+        else                return arma::conv_to<arma::vec>::from(model_->Parameters());
     }
     double getInterceptValue() const override {
         return model_->InterceptValue();
@@ -743,131 +166,44 @@ public:
 
 std::unique_ptr<RegressionAnalysis> createRegressionAnalysis(
     const std::string&                        method,
-    const arma::fmat&                         features,
+    const fm::FeatureMatrix&                  features,
     const arma::frowvec&                      responses,
     const arma::mat&                          alg_table,
     const std::map<std::string, std::string>& params,
     const std::array<double, 2>&              lambda,
-    Precision                                 precision)
+    Precision                                 precision,
+    const Field*                              field)
 {
     const std::string m = resolve_method_alias(method);
+    const bool fp64 = (precision == Precision::FP64);
 
-    if (m == "sg_lasso_logisticr") {
-        if (precision == Precision::FP64)
-            return std::make_unique<SGLassoLogisticRFP64Wrapper>(
-                features, responses, alg_table, params, lambda);
-        return std::make_unique<SGLassoLogisticRFP32Wrapper>(
-            features, responses, alg_table, params, lambda);
-    }
-    if (m == "sg_lasso_leastr") {
-        if (precision == Precision::FP64)
-            return std::make_unique<SGLassoLeastRFP64Wrapper>(
-                features, responses, alg_table, params, lambda);
-        return std::make_unique<SGLassoLeastRFP32Wrapper>(
-            features, responses, alg_table, params, lambda);
-    }
-    if (m == "olsg_lasso_leastr") {
-        if (precision == Precision::FP64)
-            return std::make_unique<OLSGLassoLeastRFP64Wrapper>(
-                features, responses, alg_table, params, lambda);
-        return std::make_unique<OLSGLassoLeastRFP32Wrapper>(
-            features, responses, alg_table, params, lambda);
-    }
-    if (m == "olsg_lasso_logisticr") {
-        if (precision == Precision::FP64)
-            return std::make_unique<OLSGLassoLogisticRFP64Wrapper>(
-                features, responses, alg_table, params, lambda);
-        return std::make_unique<OLSGLassoLogisticRFP32Wrapper>(
-            features, responses, alg_table, params, lambda);
-    }
-    if (m == "ol_sg_lasso_logisticr") {
-        if (precision == Precision::FP64)
-            return std::make_unique<OLSGLassoLogisticRvFP64Wrapper>(
-                features, responses, alg_table, params, lambda);
-        return std::make_unique<OLSGLassoLogisticRvFP32Wrapper>(
-            features, responses, alg_table, params, lambda);
-    }
-    if (m == "ol_sg_lasso_leastr") {
-        if (precision == Precision::FP64)
-            return std::make_unique<OLSGLassoLeastRvFP64Wrapper>(
-                features, responses, alg_table, params, lambda);
-        return std::make_unique<OLSGLassoLeastRvFP32Wrapper>(
-            features, responses, alg_table, params, lambda);
-    }
-    if (m == "gl_logisticr") {
-        if (precision == Precision::FP64)
-            return std::make_unique<GLLogisticRFP64Wrapper>(
-                features, responses, alg_table, params, lambda);
-        return std::make_unique<GLLogisticRFP32Wrapper>(
-            features, responses, alg_table, params, lambda);
-    }
-    throw std::runtime_error(
-        "Unknown regression method: '" + method +
-        "'. Valid: sg_lasso_logisticr, sg_lasso_leastr, olsg_lasso_logisticr, olsg_lasso_leastr, ol_sg_lasso_logisticr, ol_sg_lasso_leastr, gl_logisticr");
-}
-
-std::unique_ptr<RegressionAnalysis> createRegressionAnalysisXVal(
-    const std::string&                        method,
-    const arma::fmat&                         features,
-    const arma::frowvec&                      responses,
-    const arma::mat&                          alg_table,
-    const std::map<std::string, std::string>& params,
-    const std::array<double, 2>&              lambda,
-    const arma::rowvec&                       xval_idxs,
-    int                                       xval_id,
-    Precision                                 precision)
-{
-    const std::string m = resolve_method_alias(method);
-
-    if (m == "sg_lasso_logisticr") {
-        if (precision == Precision::FP64)
-            return std::make_unique<SGLassoLogisticRFP64Wrapper>(
-                features, responses, alg_table, params, lambda, xval_idxs, xval_id);
-        return std::make_unique<SGLassoLogisticRFP32Wrapper>(
-            features, responses, alg_table, params, lambda, xval_idxs, xval_id);
-    }
-    if (m == "sg_lasso_leastr") {
-        if (precision == Precision::FP64)
-            return std::make_unique<SGLassoLeastRFP64Wrapper>(
-                features, responses, alg_table, params, lambda, xval_idxs, xval_id);
-        return std::make_unique<SGLassoLeastRFP32Wrapper>(
-            features, responses, alg_table, params, lambda, xval_idxs, xval_id);
-    }
-    if (m == "olsg_lasso_leastr") {
-        if (precision == Precision::FP64)
-            return std::make_unique<OLSGLassoLeastRFP64Wrapper>(
-                features, responses, alg_table, params, lambda, xval_idxs, xval_id);
-        return std::make_unique<OLSGLassoLeastRFP32Wrapper>(
-            features, responses, alg_table, params, lambda, xval_idxs, xval_id);
-    }
-    if (m == "olsg_lasso_logisticr") {
-        if (precision == Precision::FP64)
-            return std::make_unique<OLSGLassoLogisticRFP64Wrapper>(
-                features, responses, alg_table, params, lambda, xval_idxs, xval_id);
-        return std::make_unique<OLSGLassoLogisticRFP32Wrapper>(
-            features, responses, alg_table, params, lambda, xval_idxs, xval_id);
-    }
-    if (m == "ol_sg_lasso_logisticr") {
-        if (precision == Precision::FP64)
-            return std::make_unique<OLSGLassoLogisticRvFP64Wrapper>(
-                features, responses, alg_table, params, lambda, xval_idxs, xval_id);
-        return std::make_unique<OLSGLassoLogisticRvFP32Wrapper>(
-            features, responses, alg_table, params, lambda, xval_idxs, xval_id);
-    }
-    if (m == "ol_sg_lasso_leastr") {
-        if (precision == Precision::FP64)
-            return std::make_unique<OLSGLassoLeastRvFP64Wrapper>(
-                features, responses, alg_table, params, lambda, xval_idxs, xval_id);
-        return std::make_unique<OLSGLassoLeastRvFP32Wrapper>(
-            features, responses, alg_table, params, lambda, xval_idxs, xval_id);
-    }
-    if (m == "gl_logisticr") {
-        if (precision == Precision::FP64)
-            return std::make_unique<GLLogisticRFP64Wrapper>(
-                features, responses, alg_table, params, lambda, xval_idxs, xval_id);
-        return std::make_unique<GLLogisticRFP32Wrapper>(
-            features, responses, alg_table, params, lambda, xval_idxs, xval_id);
-    }
+    auto make = [&](auto tag32, auto tag64) -> std::unique_ptr<RegressionAnalysis> {
+        using W32 = typename decltype(tag32)::type;
+        using W64 = typename decltype(tag64)::type;
+        if (fp64) return std::make_unique<W64>(features, responses, alg_table, params, lambda, field);
+        return std::make_unique<W32>(features, responses, alg_table, params, lambda, field);
+    };
+    if (m == "sg_lasso_logisticr")
+        return make(std::type_identity<Wrapper<SGLassoLogisticRFP32, false, false>>{},
+                    std::type_identity<Wrapper<SGLassoLogisticRFP64, true,  false>>{});
+    if (m == "sg_lasso_leastr")
+        return make(std::type_identity<Wrapper<SGLassoLeastRFP32, false, false>>{},
+                    std::type_identity<Wrapper<SGLassoLeastRFP64, true,  false>>{});
+    if (m == "olsg_lasso_leastr")
+        return make(std::type_identity<Wrapper<OLSGLassoLeastRFP32, false, true>>{},
+                    std::type_identity<Wrapper<OLSGLassoLeastRFP64, true,  true>>{});
+    if (m == "olsg_lasso_logisticr")
+        return make(std::type_identity<Wrapper<OLSGLassoLogisticRFP32, false, true>>{},
+                    std::type_identity<Wrapper<OLSGLassoLogisticRFP64, true,  true>>{});
+    if (m == "ol_sg_lasso_logisticr")
+        return make(std::type_identity<Wrapper<OLSGLassoLogisticRvFP32, false, true>>{},
+                    std::type_identity<Wrapper<OLSGLassoLogisticRvFP64, true,  true>>{});
+    if (m == "ol_sg_lasso_leastr")
+        return make(std::type_identity<Wrapper<OLSGLassoLeastRvFP32, false, true>>{},
+                    std::type_identity<Wrapper<OLSGLassoLeastRvFP64, true,  true>>{});
+    if (m == "gl_logisticr")
+        return make(std::type_identity<Wrapper<GLLogisticRFP32, false, false>>{},
+                    std::type_identity<Wrapper<GLLogisticRFP64, true,  false>>{});
     throw std::runtime_error(
         "Unknown regression method: '" + method +
         "'. Valid: sg_lasso_logisticr, sg_lasso_leastr, olsg_lasso_logisticr, olsg_lasso_leastr, ol_sg_lasso_logisticr, ol_sg_lasso_leastr, gl_logisticr");

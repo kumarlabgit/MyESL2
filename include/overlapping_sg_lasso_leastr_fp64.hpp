@@ -1,5 +1,8 @@
 #include <armadillo>
+#include "feature_matrix.hpp"
 #include <stdexcept>
+#include <cstdint>
+#include <vector>
 
 //namespace mlpack {
 //namespace regression /** Regression methods. */ {
@@ -13,22 +16,12 @@ class OLSGLassoLeastRFP64
 {
  public:
 
-  OLSGLassoLeastRFP64(const arma::mat& features,
+  OLSGLassoLeastRFP64(const fm::FeatureMatrix& features,
                    const arma::rowvec& responses,
                    const arma::mat& weights,
-                   const arma::rowvec& field,
+                   const std::vector<int32_t>& field,
                    double* lambda,
                    std::map<std::string, std::string> slep_opts,
-                   const bool intercept = true);
-
-  OLSGLassoLeastRFP64(const arma::mat& features,
-                   const arma::rowvec& responses,
-                   const arma::mat& weights,
-                   const arma::rowvec& field,
-                   double* lambda,
-                   std::map<std::string, std::string> slep_opts,
-                   const arma::rowvec& xval_idxs,
-                   int xval_id,
                    const bool intercept = true);
 
   /**
@@ -38,11 +31,11 @@ class OLSGLassoLeastRFP64
    */
   OLSGLassoLeastRFP64() : lambda(), intercept(true) { }
 
-  arma::vec& Train(const arma::mat& features,
+  arma::vec& Train(const fm::FeatureMatrix& features,
                const arma::rowvec& responses,
                const arma::mat& weights,
                std::map<std::string, std::string> slep_opts,
-               const arma::rowvec& field,
+               const std::vector<int32_t>& field,
                const bool intercept = true);
 
   void writeModelToXMLStream(std::ofstream& XMLFile);

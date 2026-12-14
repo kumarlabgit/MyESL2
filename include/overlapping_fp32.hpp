@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
+#include <stdint.h>
 
 
 /*
@@ -95,7 +96,7 @@
 inline void identifySomeZeroEntries(float * u, int * zeroGroupFlag, int *entrySignFlag,
         int *pp, int *gg,
         float *v, float lambda1, float lambda2,
-        int p, int g, float * w, float *G){
+        int p, int g, float * w, const int32_t *G){
 
     int i, j, newZeroNum, iterStep=0;
     float twoNorm, temp;
@@ -221,7 +222,7 @@ inline void identifySomeZeroEntries(float * u, int * zeroGroupFlag, int *entrySi
 inline void xFromY(float *x, float *y,
         float *u, float *Y,
         int p, int g, int *zeroGroupFlag,
-        float *G, float *w){
+        const int32_t *G, float *w){
 
     int i,j;
 
@@ -268,7 +269,7 @@ inline void xFromY(float *x, float *y,
 inline void YFromx(float *Y,
         float *xnew, float *Ynew,
         float lambda2, int g, int *zeroGroupFlag,
-        float *G, float *w){
+        const int32_t *G, float *w){
 
     int i, j;
     float twoNorm, temp;
@@ -317,7 +318,7 @@ inline void YFromx(float *Y,
 
 inline void dualityGap(float *gap, float *penalty2,
         float *x, float *Y, int g, int *zeroGroupFlag,
-        float *G, float *w, float lambda2){
+        const int32_t *G, float *w, float lambda2){
 
     int i,j;
     float temp, twoNorm, innerProduct;
@@ -375,7 +376,7 @@ inline void dualityGap(float *gap, float *penalty2,
 
 inline void overlapping_gd(float *x, float *gap, float *penalty2,
         float *v, int p, int g, float lambda1, float lambda2,
-        float *w, float *G, float *Y, int maxIter, int flag, float tol){
+        float *w, const int32_t *G, float *Y, int maxIter, int flag, float tol){
 
     int YSize=(int) w[3*(g-1) +1]+1;
     float *u=(float *)malloc(sizeof(float)*p);
@@ -519,7 +520,7 @@ inline void overlapping_gd(float *x, float *gap, float *penalty2,
              *void xFromY(float *x, float *y,
              *            float *u, float *Y,
              *            int p, int g, int *zeroGroupFlag,
-             *            float *G, float *w)
+             *            const int32_t *G, float *w)
              */
             xFromY(xnew, y, u, Ynew, p, g, zeroGroupFlag, G, w);
 
@@ -585,7 +586,7 @@ inline void overlapping_gd(float *x, float *gap, float *penalty2,
          *
          * void dualityGap(float *gap, float *penalty2,
          *               float *x, float *Y, int g, int *zeroGroupFlag,
-         *               float *G, float *w, float lambda2)
+         *               const int32_t *G, float *w, float lambda2)
          *
          */
         dualityGap(gap, penalty2, xnew, Ynew, g, zeroGroupFlag, G, w, lambda2);
@@ -633,7 +634,7 @@ inline void overlapping_gd(float *x, float *gap, float *penalty2,
              *void YFromx(float *Y,
              *            float *xnew, float *Ynew,
              *            float lambda2, int g, int *zeroGroupFlag,
-             *            float *G, float *w)
+             *            const int32_t *G, float *w)
              */
             YFromx(Y, xnew, Ynew, lambda2, g, zeroGroupFlag, G, w);
 
@@ -642,7 +643,7 @@ inline void overlapping_gd(float *x, float *gap, float *penalty2,
              *void xFromY(float *x, float *y,
              *            float *u, float *Y,
              *            int p, int g, int *zeroGroupFlag,
-             *            float *G, float *w)
+             *            const int32_t *G, float *w)
              *
              */
             xFromY(x, y, u, Y, p, g, zeroGroupFlag, G, w);
@@ -651,7 +652,7 @@ inline void overlapping_gd(float *x, float *gap, float *penalty2,
              *
              * void dualityGap(float *gap, float *penalty2,
              *               float *x, float *Y, int g, int *zeroGroupFlag,
-             *               float *G, float *w, float lambda2)
+             *               const int32_t *G, float *w, float lambda2)
              *
              */
             dualityGap(&gapR, &penalty2R, x, Y, g, zeroGroupFlag, G, w, lambda2);
@@ -741,7 +742,7 @@ inline void overlapping_gd(float *x, float *gap, float *penalty2,
  *  gradientDescentStep(float *xnew, float *Ynew,
         float *LL, float *u,
         float *x, float *Y, int p, int g, int * zeroGroupFlag,
-        float *G, float *w)
+        const int32_t *G, float *w)
  *
  */
 
@@ -749,7 +750,7 @@ inline void overlapping_gd(float *x, float *gap, float *penalty2,
 inline void gradientDescentStep(float *xnew, float *Ynew,
         float *LL, float *u, float *y, int *entrySignFlag, float lambda2,
         float *x, float *Y, int p, int g, int * zeroGroupFlag,
-        float *G, float *w){
+        const int32_t *G, float *w){
 
     float twoNorm, temp, L=*LL, leftValue, rightValue;
     int i,j;
@@ -788,7 +789,7 @@ inline void gradientDescentStep(float *xnew, float *Ynew,
          *void xFromY(float *x, float *y,
          *            float *u, float *Y,
          *            int p, int g, int *zeroGroupFlag,
-         *            float *G, float *w)
+         *            const int32_t *G, float *w)
          */
         xFromY(xnew, y, u, Ynew, p, g, zeroGroupFlag, G, w);
 
@@ -864,7 +865,7 @@ inline void gradientDescentStep(float *xnew, float *Ynew,
 
 inline void overlapping_agd(float *x, float *gap, float *penalty2,
         float *v, int p, int g, float lambda1, float lambda2,
-        float *w, float *G, float *Y, int maxIter, int flag, float tol){
+        float *w, const int32_t *G, float *Y, int maxIter, int flag, float tol){
 
     int YSize=(int) w[3*(g-1) +1]+1;
     float *u=(float *)malloc(sizeof(float)*p);
@@ -975,7 +976,7 @@ inline void overlapping_agd(float *x, float *gap, float *penalty2,
      * gradientDescentStep(float *xnew, float *Ynew,
         float *LL, float *u, float *y, int *entrySignFlag, float lambda2,
         float *x, float *Y, int p, int g, int * zeroGroupFlag,
-        float *G, float *w)
+        const int32_t *G, float *w)
      */
 
     gradientDescentStep(xnew, Ynew,
@@ -1081,7 +1082,7 @@ inline void overlapping_agd(float *x, float *gap, float *penalty2,
              *void xFromY(float *x, float *y,
              *            float *u, float *Y,
              *            int p, int g, int *zeroGroupFlag,
-             *            float *G, float *w)
+             *            const int32_t *G, float *w)
              */
 
             xFromY(xnew, y, u, Ynew, p, g, zeroGroupFlag, G, w);
@@ -1149,7 +1150,7 @@ inline void overlapping_agd(float *x, float *gap, float *penalty2,
          *
          * void dualityGap(float *gap, float *penalty2,
          *               float *x, float *Y, int g, int *zeroGroupFlag,
-         *               float *G, float *w, float lambda2)
+         *               const int32_t *G, float *w, float lambda2)
          *
          */
         dualityGap(gap, penalty2,
@@ -1222,7 +1223,7 @@ inline void overlapping_agd(float *x, float *gap, float *penalty2,
              *void YFromx(float *Y,
              *            float *xnew, float *Ynew,
              *            float lambda2, int g, int *zeroGroupFlag,
-             *            float *G, float *w)
+             *            const int32_t *G, float *w)
              */
             YFromx(YS, xnew, Ynew, lambda2, g, zeroGroupFlag, G, w);
 
@@ -1231,7 +1232,7 @@ inline void overlapping_agd(float *x, float *gap, float *penalty2,
              *void xFromY(float *x, float *y,
              *            float *u, float *Y,
              *            int p, int g, int *zeroGroupFlag,
-             *            float *G, float *w)
+             *            const int32_t *G, float *w)
              *
              */
             xFromY(xS, y, u, YS, p, g, zeroGroupFlag, G, w);
@@ -1240,7 +1241,7 @@ inline void overlapping_agd(float *x, float *gap, float *penalty2,
              *
              * void dualityGap(float *gap, float *penalty2,
              *               float *x, float *Y, int g, int *zeroGroupFlag,
-             *               float *G, float *w, float lambda2)
+             *               const int32_t *G, float *w, float lambda2)
              *
              */
 
@@ -1292,7 +1293,7 @@ inline void overlapping_agd(float *x, float *gap, float *penalty2,
                      * gradientDescentStep(float *xnew, float *Ynew,
                      * float *LL, float *u, float *y, int *entrySignFlag, float lambda2,
                      * float *x, float *Y, int p, int g, int * zeroGroupFlag,
-                     * float *G, float *w)
+                     * const int32_t *G, float *w)
                      */
                     gradientDescentStep(x, Y,
                             &L, u, y, entrySignFlag,lambda2,
@@ -1378,7 +1379,7 @@ inline void overlapping_agd(float *x, float *gap, float *penalty2,
 
 inline void overlapping(float *x, float *gap, float *penalty2,
         float *v, int p, int g, float lambda1, float lambda2,
-        float *w, float *G, float *Y, int maxIter, int flag, float tol){
+        float *w, const int32_t *G, float *Y, int maxIter, int flag, float tol){
     switch(flag){
         case 0:
         case 1:

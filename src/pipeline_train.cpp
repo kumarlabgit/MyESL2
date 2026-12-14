@@ -20,6 +20,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <cmath>
 #include <numeric>
 #include <random>
@@ -204,7 +205,7 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
 
     const fs::path& output_dir      = opts.output_dir;
     const std::string& method       = opts.method;
-    const arma::fmat&  features     = enc.features;
+    const fm::FeatureMatrix& features = *enc.matrix;
     const arma::frowvec& responses  = enc.responses;
     arma::mat          alg_table    = enc.alg_table; // mutable copy; row 2 may be rewritten per penalty term
     uint32_t N                      = enc.N;
@@ -856,7 +857,7 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
         fs::path id_field = output_dir / "field.txt";
         if (!fs::exists(id_field)) {
             std::ofstream ff(id_field);
-            for (arma::uword j = 0; j < features.n_cols; ++j) {
+            for (uint64_t j = 0; j < features.cols(); ++j) {
                 if (j > 0) ff << ',';
                 ff << (j + 1);  // 1-based
             }
@@ -864,6 +865,18 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
         }
         opts.params["field"] = id_field.string();
     }
+    // Read the field once and share it with every solver call, instead of each
+    // call parsing the CSV into its own copy. A missing or unreadable field is
+    // left to the solver call, which reports it as before.
+    std::optional<regression::Field> field_storage;
+    if (regression::method_uses_field(method)) {
+        auto fit = opts.params.find("field");
+        if (fit != opts.params.end()) {
+            try { field_storage = regression::load_field(fit->second); }
+            catch (const std::exception&) {}
+        }
+    }
+    const regression::Field* field = field_storage ? &*field_storage : nullptr;
     pipeline_utils::log_rss("train: before lambda loop");
 
     // ── Model generation log ────────────────────────────────────────────────────
@@ -1073,7 +1086,8 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
             if (opts.nfolds == 0) {
                 // Single model
                 auto regr = regression::createRegressionAnalysis(
-                    method, features, responses, alg_table.t(), opts.params, lam, opts.precision);
+                    method, features, responses, alg_table.t(), opts.params, lam, opts.precision,
+                    field);
                 {
                     pipeline_utils::AtomicOut wo(lam_dir / "weights.txt");
                     fs::path map_path = (method == "ol_sg_lasso_logisticr" || method == "ol_sg_lasso_leastr")
@@ -1105,21 +1119,21 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
                 for (int k = 0; k < opts.nfolds; ++k) {
                     std::unique_ptr<regression::RegressionAnalysis> regr;
                     feature_normalize::Params norm;   // only when fold_normalize
-                    if (fold_normalize) {
-                        // Fitted on the training samples alone: a held-out sample
-                        // that helped set a column's scale would have helped decide
-                        // how heavily that column is penalized.
+                    {
+                        // The fold's training samples as a matrix of their own.
                         const arma::uvec in_training = arma::find(xval_idxs != k);
-                        arma::fmat X = features.rows(in_training);
+                        const std::vector<uint32_t> train_rows(in_training.begin(), in_training.end());
+                        std::unique_ptr<fm::FeatureMatrix> X = features.subset_rows(train_rows);
                         const arma::frowvec y = responses.elem(in_training).t();
-                        norm = feature_normalize::fit(X, enc.fold_normalize);
-                        feature_normalize::apply(X, norm);
+                        if (fold_normalize) {
+                            // Fitted on the training samples alone: a held-out sample
+                            // that helped set a column's scale would have helped decide
+                            // how heavily that column is penalized.
+                            norm = fm::fit_normalization(*X, enc.fold_normalize);
+                            X->normalize(norm);
+                        }
                         regr = regression::createRegressionAnalysis(
-                            method, X, y, alg_table.t(), opts.params, lam, opts.precision);
-                    } else {
-                        regr = regression::createRegressionAnalysisXVal(
-                            method, features, responses, alg_table.t(), opts.params, lam,
-                            xval_idxs, k, opts.precision);
+                            method, *X, y, alg_table.t(), opts.params, lam, opts.precision, field);
                     }
                     fs::path fw = lam_dir / ("weights_fold_" + std::to_string(k) + ".txt");
                     {
@@ -1193,8 +1207,8 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
                         double pred = fold_intercept;
                         for (auto& [col, w] : fold_weights) {
                             const float x = fold_normalize
-                                ? feature_normalize::value(features(i, col), norm, col)
-                                : features(i, col);
+                                ? feature_normalize::value(features.value(i, col), norm, col)
+                                : features.value(i, col);
                             pred += w * static_cast<double>(x);
                         }
                         cv_preds[i] = pred;
@@ -1319,7 +1333,7 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
 
                     auto regr = regression::createRegressionAnalysis(
                         method, features, responses, alg_table.t(),
-                        opts.params, lam, opts.precision);
+                        opts.params, lam, opts.precision, field);
                     fs::path wpath = lam_dir / "weights.txt";
                     {
                         pipeline_utils::AtomicOut wo(wpath);

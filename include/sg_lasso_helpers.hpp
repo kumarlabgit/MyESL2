@@ -1,13 +1,17 @@
 #pragma once
 
 #include <armadillo>
+#include <cstdint>
+#include <vector>
 
 // Counts the number of gene groups (defined by rows in `ranges`) that contain
 // at least one non-zero coefficient in `arr`.
 // `ranges` is an n_genes × 2 matrix of 1-based [start, end] column indices.
+// In the overload with `field`, the ranges index `field` (0-based column of `arr`
+// for each expanded entry).
 template<typename T>
-int countNonZeroGenes(const arma::Col<T>& arr, const arma::mat& ranges, const arma::Row<T>& field) {
-    auto detectNonZeroInRange = [&arr](int start, int end, const arma::Row<T>& field) -> int {
+int countNonZeroGenes(const arma::Col<T>& arr, const arma::mat& ranges, const std::vector<int32_t>& field) {
+    auto detectNonZeroInRange = [&arr](int start, int end, const std::vector<int32_t>& field) -> int {
         for (int i = start; i <= end; ++i) {
             if (arr(field[i]) != 0) {
                 return 1;

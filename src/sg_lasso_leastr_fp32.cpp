@@ -1,13 +1,12 @@
 
 #include "sg_lasso_leastr_fp32.hpp"
 #include "sg_lasso_helpers.hpp"
-#include "cblas_decl.hpp"
 #include <sstream>
 #include <iomanip>
 #include <cstring>
 #include <span>
 
-SGLassoLeastRFP32::SGLassoLeastRFP32(const arma::fmat& features,
+SGLassoLeastRFP32::SGLassoLeastRFP32(const fm::FeatureMatrix& features,
                                    const arma::frowvec& responses,
                                    const arma::mat& weights,
                                    double* lambda,
@@ -17,23 +16,6 @@ SGLassoLeastRFP32::SGLassoLeastRFP32(const arma::fmat& features,
     intercept(intercept)
 {
   Train(features, responses, weights, slep_opts, intercept);
-}
-
-
-SGLassoLeastRFP32::SGLassoLeastRFP32(const arma::fmat& features,
-                                   const arma::frowvec& responses,
-                                   const arma::mat& weights,
-                                   double* lambda,
-                                   std::map<std::string, std::string> slep_opts,
-                                   const arma::rowvec& xval_idxs,
-                                   int xval_id,
-                                   const bool intercept) :
-    lambda(lambda),
-    intercept(intercept)
-{
-  //subset features and responses according to xval_id and xval_idxs
-  arma::uvec indices = arma::find(xval_idxs != xval_id);
-  Train(features.rows(indices), responses.elem(indices).t(), weights, slep_opts, intercept);
 }
 
 
@@ -88,7 +70,7 @@ void SGLassoLeastRFP32::writeSparseMappedWeightsToStream(std::ofstream& MappedWe
 }
 
 
-arma::fvec& SGLassoLeastRFP32::Train(const arma::fmat& features,
+arma::fvec& SGLassoLeastRFP32::Train(const fm::FeatureMatrix& features,
                                const arma::frowvec& responses,
                                const arma::mat& weights,
                                std::map<std::string, std::string> slep_opts,
@@ -134,10 +116,10 @@ arma::fvec& SGLassoLeastRFP32::Train(const arma::fmat& features,
 	opts_disableEC = std::stoi(slep_opts["disableEC"]);
   }
 
-  const size_t m = features.n_rows;
-  const size_t n = features.n_cols;
+  const size_t m = features.rows();
+  const size_t n = features.cols();
 
-  const arma::fmat& A = features;
+  const fm::FeatureMatrix& A = features;
   arma::mat& ind = opts_ind;
 
   // Pre-compute flattened group structure
@@ -165,22 +147,14 @@ arma::fvec& SGLassoLeastRFP32::Train(const arma::fmat& features,
   }
 
   // ── Native flat-array implementation ─────────────────────────────────────────
-  const float* A_ptr = A.memptr(); // column-major: A(i,j) = A_ptr[j*m + i]
-  const int M_int = static_cast<int>(m);
-  const int N_int = static_cast<int>(n);
-
   // Helper: out = A * x_in  (m×n × n×1 = m×1)
   auto matvec = [&](const float* x_in, float* out) {
-    cblas_sgemv(MYESL_CBLAS_COL_MAJOR, MYESL_CBLAS_NO_TRANS,
-                M_int, N_int, 1.0f, A_ptr, M_int,
-                x_in, 1, 0.0f, out, 1);
+    A.multiply(false, x_in, out);
   };
 
   // Helper: out = A^T * b_in  (n×m × m×1 = n×1)
   auto matvec_t = [&](const float* b_in, float* out) {
-    cblas_sgemv(MYESL_CBLAS_COL_MAJOR, MYESL_CBLAS_TRANS,
-                M_int, N_int, 1.0f, A_ptr, M_int,
-                b_in, 1, 0.0f, out, 1);
+    A.multiply(true, b_in, out);
   };
 
   // Helper: float dot product

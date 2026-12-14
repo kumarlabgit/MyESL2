@@ -24,7 +24,6 @@
 #include "gl_logisticr_fp64.hpp"
 #include "eppVector.hpp"
 #include "sg_lasso_helpers.hpp"
-#include "cblas_decl.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -37,7 +36,7 @@
 #include <vector>
 
 
-GLLogisticRFP64::GLLogisticRFP64(const arma::mat& features,
+GLLogisticRFP64::GLLogisticRFP64(const fm::FeatureMatrix& features,
                                  const arma::rowvec& responses,
                                  const arma::mat& weights,
                                  double* lambda,
@@ -46,21 +45,6 @@ GLLogisticRFP64::GLLogisticRFP64(const arma::mat& features,
     : lambda(lambda), intercept(intercept)
 {
     Train(features, responses, weights, slep_opts, intercept);
-}
-
-GLLogisticRFP64::GLLogisticRFP64(const arma::mat& features,
-                                 const arma::rowvec& responses,
-                                 const arma::mat& weights,
-                                 double* lambda,
-                                 std::map<std::string, std::string> slep_opts,
-                                 const arma::rowvec& xval_idxs,
-                                 int xval_id,
-                                 const bool intercept)
-    : lambda(lambda), intercept(intercept)
-{
-    // Subset features and responses according to xval_id and xval_idxs.
-    arma::uvec indices = arma::find(xval_idxs != xval_id);
-    Train(features.rows(indices), responses.elem(indices).t(), weights, slep_opts, intercept);
 }
 
 void GLLogisticRFP64::writeModelToXMLStream(std::ofstream& XMLFile)
@@ -124,7 +108,7 @@ void GLLogisticRFP64::writeSparseMappedWeightsToStream(std::ofstream& MappedWeig
     FeatureMap.seekg(0);
 }
 
-const arma::vec& GLLogisticRFP64::Train(const arma::mat& A,
+const arma::vec& GLLogisticRFP64::Train(const fm::FeatureMatrix& A,
                                         const arma::rowvec& responses,
                                         const arma::mat& weights,
                                         std::map<std::string, std::string> slep_opts,
@@ -200,8 +184,8 @@ const arma::vec& GLLogisticRFP64::Train(const arma::mat& A,
         }
     }
 
-    const size_t m = A.n_rows;
-    const size_t n = A.n_cols;
+    const size_t m = A.rows();
+    const size_t n = A.cols();
 
     const arma::mat& ind_mat = weights;
     if (ind_mat.n_cols < 2) {
@@ -241,24 +225,15 @@ const arma::vec& GLLogisticRFP64::Train(const arma::mat& A,
     // defaults it to ones(). Match that: ignore ind_mat.col(2) and default to 1.
     std::vector<double> gWeight(k, 1.0);
 
-    // ── Raw-pointer matvec helpers (mirror src/sg_lasso_fp64.cpp:227-256) ────
-    // A is column-major (Armadillo default): A(i,j) = A_ptr[j*m + i]
-    const double* A_ptr = A.memptr();
-    const int M_int = static_cast<int>(m);
-    const int N_int = static_cast<int>(n);
-
-    // matvec: out = A * x_in  via cblas_dgemv (y = alpha*A*x + beta*y)
+    // ── Matvec helpers via the feature matrix's two products ───────────────
+    // matvec: out = A * x_in
     auto matvec = [&](const double* x_in, double* out) {
-        cblas_dgemv(MYESL_CBLAS_COL_MAJOR, MYESL_CBLAS_NO_TRANS,
-                    M_int, N_int, 1.0, A_ptr, M_int,
-                    x_in, 1, 0.0, out, 1);
+        A.multiply(false, x_in, out);
     };
 
-    // matvec_t: out = A^T * b_in  via cblas_dgemv with CblasTrans
+    // matvec_t: out = A^T * b_in
     auto matvec_t = [&](const double* b_in, double* out) {
-        cblas_dgemv(MYESL_CBLAS_COL_MAJOR, MYESL_CBLAS_TRANS,
-                    M_int, N_int, 1.0, A_ptr, M_int,
-                    b_in, 1, 0.0, out, 1);
+        A.multiply(true, b_in, out);
     };
 
     // Dot product / sum helpers mirror Armadillo's 2-way split accumulators

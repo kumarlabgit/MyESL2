@@ -4,6 +4,7 @@
 
 //#include <mlpack/prereqs.hpp>
 #include <armadillo>
+#include "feature_matrix.hpp"
 #include <stdexcept>
 
 //namespace mlpack {
@@ -18,20 +19,11 @@ class SGLassoLeastRFP64
 {
  public:
 
-  SGLassoLeastRFP64(const arma::mat& features,
+  SGLassoLeastRFP64(const fm::FeatureMatrix& features,
                    const arma::rowvec& responses,
                    const arma::mat& weights,
                    double* lambda,
                    std::map<std::string, std::string> slep_opts,
-                   const bool intercept = true);
-
-  SGLassoLeastRFP64(const arma::mat& features,
-                   const arma::rowvec& responses,
-                   const arma::mat& weights,
-                   double* lambda,
-                   std::map<std::string, std::string> slep_opts,
-                   const arma::rowvec& xval_idxs,
-                   int xval_id,
                    const bool intercept = true);
 
   /**
@@ -41,7 +33,7 @@ class SGLassoLeastRFP64
    */
   SGLassoLeastRFP64() : lambda(), intercept(true) { }
 
-  arma::vec& Train(const arma::mat& features,
+  arma::vec& Train(const fm::FeatureMatrix& features,
                const arma::rowvec& responses,
                const arma::mat& weights,
                std::map<std::string, std::string> slep_opts,

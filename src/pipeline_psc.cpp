@@ -18,6 +18,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <set>
 #include <sstream>
@@ -1749,6 +1750,23 @@ void run_psc(const PscOptions& opts) {
                 input_fhr = build_input_feature_hit_rows(prep.features);
             }
 
+            // The solver matrix, built once per combo in the run's precision and
+            // shared by every lambda; prep.features is not read after this.
+            const std::shared_ptr<const fm::FeatureMatrix> solver_matrix =
+                fm::make_dense(std::move(prep.features), precision == regression::Precision::FP64);
+            // The field, read once for every solver call.
+            std::optional<regression::Field> field_storage;
+            if (regression::method_uses_field(effective_opts.method)) {
+                auto fit = effective_opts.params.find("field");
+                // A file that fails to load is left to each solver call, which
+                // reports it per lambda as before.
+                if (fit != effective_opts.params.end()) {
+                    try { field_storage = regression::load_field(fit->second); }
+                    catch (const std::exception&) {}
+                }
+            }
+            const regression::Field* solver_field = field_storage ? &*field_storage : nullptr;
+
             std::string combo_tag = combo.combo_tag;
             if (effective_opts.make_pair_randomized_null_models)
                 combo_tag += "_" + std::to_string(random_rep);
@@ -1816,12 +1834,13 @@ void run_psc(const PscOptions& opts) {
                     try {
                         regr = regression::createRegressionAnalysis(
                             effective_opts.method,
-                            prep.features,
+                            *solver_matrix,
                             prep.responses,
                             alg_table_t,
                             effective_opts.params,
                             lambda_pair,
-                            precision);
+                            precision,
+                            solver_field);
                     } catch (const std::exception& e) {
                         std::cerr << "  Warning: solver failed for lambda=["
                                   << lam[0] << "," << lam[1] << "]: " << e.what() << "\n";

@@ -1180,7 +1180,10 @@ EncodeResult encode(const EncodeOptions& opts)
     // 10. Populate and return result
     // ----------------------------------------------------------------
     EncodeResult result;
-    result.features           = std::move(features);
+    // An fp64 run converts the matrix to double here, once, rather than in every
+    // solver call.
+    result.matrix             = fm::make_dense(std::move(features),
+                                               opts.precision == regression::Precision::FP64);
     if (deferred_norm) result.fold_normalize = opts.feature_normalize;
     result.responses          = std::move(responses);
     result.alg_table          = std::move(alg_table);

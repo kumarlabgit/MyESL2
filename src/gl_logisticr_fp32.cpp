@@ -9,8 +9,8 @@
 // line-search loop while still benefiting from float bandwidth/throughput
 // on the per-element updates.
 //
-// Matvec calls route to cblas_sgemv (the float counterpart to cblas_dgemv
-// used by the FP64 variant). Dot products and reductions use double
+// Matvec calls go through the feature matrix's fp32 products (the float
+// counterpart to the FP64 variant's). Dot products and reductions use double
 // accumulators over float inputs to limit FP32 round-off accumulation.
 //
 // The prox step calls eppVector_inplace(float*, ...) which round-trips each
@@ -24,7 +24,6 @@
 #include "gl_logisticr_fp32.hpp"
 #include "eppVector.hpp"
 #include "sg_lasso_helpers.hpp"
-#include "cblas_decl.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -37,7 +36,7 @@
 #include <vector>
 
 
-GLLogisticRFP32::GLLogisticRFP32(const arma::fmat& features,
+GLLogisticRFP32::GLLogisticRFP32(const fm::FeatureMatrix& features,
                                  const arma::frowvec& responses,
                                  const arma::mat& weights,
                                  double* lambda,
@@ -46,21 +45,6 @@ GLLogisticRFP32::GLLogisticRFP32(const arma::fmat& features,
     : lambda(lambda), intercept(intercept)
 {
     Train(features, responses, weights, slep_opts, intercept);
-}
-
-GLLogisticRFP32::GLLogisticRFP32(const arma::fmat& features,
-                                 const arma::frowvec& responses,
-                                 const arma::mat& weights,
-                                 double* lambda,
-                                 std::map<std::string, std::string> slep_opts,
-                                 const arma::rowvec& xval_idxs,
-                                 int xval_id,
-                                 const bool intercept)
-    : lambda(lambda), intercept(intercept)
-{
-    // Subset features and responses according to xval_id and xval_idxs.
-    arma::uvec indices = arma::find(xval_idxs != xval_id);
-    Train(features.rows(indices), responses.elem(indices).t(), weights, slep_opts, intercept);
 }
 
 void GLLogisticRFP32::writeModelToXMLStream(std::ofstream& XMLFile)
@@ -115,7 +99,7 @@ void GLLogisticRFP32::writeSparseMappedWeightsToStream(std::ofstream& MappedWeig
     FeatureMap.seekg(0);
 }
 
-const arma::fvec& GLLogisticRFP32::Train(const arma::fmat& A,
+const arma::fvec& GLLogisticRFP32::Train(const fm::FeatureMatrix& A,
                                          const arma::frowvec& responses,
                                          const arma::mat& weights,
                                          std::map<std::string, std::string> slep_opts,
@@ -187,8 +171,8 @@ const arma::fvec& GLLogisticRFP32::Train(const arma::fmat& A,
         }
     }
 
-    const size_t m = A.n_rows;
-    const size_t n = A.n_cols;
+    const size_t m = A.rows();
+    const size_t n = A.cols();
 
     const arma::mat& ind_mat = weights;
     if (ind_mat.n_cols < 2) {
@@ -222,21 +206,13 @@ const arma::fvec& GLLogisticRFP32::Train(const arma::fmat& A,
     // Per-group weights default to 1.0 (MyESL's wrapper doesn't populate gWeight).
     std::vector<double> gWeight(k, 1.0);
 
-    // ── Raw-pointer matvec helpers via cblas_sgemv ─────────────────────────
-    const float* A_ptr = A.memptr();
-    const int M_int = static_cast<int>(m);
-    const int N_int = static_cast<int>(n);
-
+    // ── Matvec helpers via the feature matrix's two products ───────────────
     auto matvec = [&](const float* x_in, float* out) {
-        cblas_sgemv(MYESL_CBLAS_COL_MAJOR, MYESL_CBLAS_NO_TRANS,
-                    M_int, N_int, 1.0f, A_ptr, M_int,
-                    x_in, 1, 0.0f, out, 1);
+        A.multiply(false, x_in, out);
     };
 
     auto matvec_t = [&](const float* b_in, float* out) {
-        cblas_sgemv(MYESL_CBLAS_COL_MAJOR, MYESL_CBLAS_TRANS,
-                    M_int, N_int, 1.0f, A_ptr, M_int,
-                    b_in, 1, 0.0f, out, 1);
+        A.multiply(true, b_in, out);
     };
 
     // ── Float reduction helpers with double accumulators ───────────────────

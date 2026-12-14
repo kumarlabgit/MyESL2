@@ -2,6 +2,7 @@
 #include <armadillo>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -12,8 +13,9 @@ namespace fs = std::filesystem;
 namespace pipeline {
 
 struct EncodeResult {
-    arma::fmat   features;                      // N × C, fp32
-    // Normalization still to be applied to `features`, fitted separately on each
+    // N × C, in the run's precision; shared read-only by every solver call.
+    std::shared_ptr<const fm::FeatureMatrix> matrix;
+    // Normalization still to be applied to `matrix`, fitted separately on each
     // cross-validation fold's training rows. "none" when features are final.
     std::string  fold_normalize = "none";
     arma::frowvec responses;                    // 1 × N, fp32

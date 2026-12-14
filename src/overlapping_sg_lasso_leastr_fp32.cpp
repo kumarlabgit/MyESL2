@@ -2,17 +2,16 @@
 #include "overlapping_sg_lasso_leastr_fp32.hpp"
 #include "overlapping_fp32.hpp"
 #include "sg_lasso_helpers.hpp"
-#include "cblas_decl.hpp"
 #include <sstream>
 #include <iomanip>
 #include <cstring>
 #include <span>
 
 
-OLSGLassoLeastRFP32::OLSGLassoLeastRFP32(const arma::fmat& features,
+OLSGLassoLeastRFP32::OLSGLassoLeastRFP32(const fm::FeatureMatrix& features,
                                    const arma::frowvec& responses,
                                    const arma::mat& weights,
-                                   const arma::rowvec& field,
+                                   const std::vector<int32_t>& field,
                                    double* lambda,
                                    std::map<std::string, std::string> slep_opts,
                                    const bool intercept) :
@@ -20,24 +19,6 @@ OLSGLassoLeastRFP32::OLSGLassoLeastRFP32(const arma::fmat& features,
     intercept(intercept)
 {
   Train(features, responses, weights, slep_opts, field, intercept);
-}
-
-
-OLSGLassoLeastRFP32::OLSGLassoLeastRFP32(const arma::fmat& features,
-                                   const arma::frowvec& responses,
-                                   const arma::mat& weights,
-                                   const arma::rowvec& field,
-                                   double* lambda,
-                                   std::map<std::string, std::string> slep_opts,
-                                   const arma::rowvec& xval_idxs,
-                                   int xval_id,
-                                   const bool intercept) :
-    lambda(lambda),
-    intercept(intercept)
-{
-  //subset features and responses according to xval_id and xval_idxs
-  arma::uvec indices = arma::find(xval_idxs != xval_id);
-  Train(features.cols(indices), responses.elem(indices).t(), weights, slep_opts, field, intercept);
 }
 
 
@@ -108,11 +89,11 @@ void OLSGLassoLeastRFP32::writeSparseMappedWeightsToStream(std::ofstream& Mapped
 }
 
 
-arma::fvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
+arma::fvec& OLSGLassoLeastRFP32::Train(const fm::FeatureMatrix& features,
                                const arma::frowvec& responses,
                                const arma::mat& weights,
                                std::map<std::string, std::string> slep_opts,
-                               const arma::rowvec& field,
+                               const std::vector<int32_t>& field,
                                const bool intercept)
 {
   this->intercept = intercept;
@@ -136,7 +117,6 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
   double opts_tol = 0.0001;
   arma::fmat opts_ind = arma::conv_to<arma::fmat>::from(weights);
   opts_ind.cols(0,1) = opts_ind.cols(0,1) - 1;
-  arma::frowvec opts_field = arma::conv_to<arma::frowvec>::from(field) - 1.0f;
 
   //Set overlapping specific parameters to defaults
   int opts_maxIter2 = 100;
@@ -215,9 +195,9 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
         }
   }
 
-  const arma::fmat& A = features;
-  const size_t m = A.n_rows;
-  const size_t n = A.n_cols;
+  const fm::FeatureMatrix& A = features;
+  const size_t m = A.rows();
+  const size_t n = A.cols();
 
   int groupNum = opts_ind.n_rows;
 
@@ -230,20 +210,12 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
   }
 
   // ── Native flat-array implementation (float) ──────────────────────────────────
-  const float* A_ptr = A.memptr();
-  const int M_int = static_cast<int>(m);
-  const int N_int = static_cast<int>(n);
-
   auto matvec = [&](const float* x_in, float* out) {
-    cblas_sgemv(MYESL_CBLAS_COL_MAJOR, MYESL_CBLAS_NO_TRANS,
-                M_int, N_int, 1.0f, A_ptr, M_int,
-                x_in, 1, 0.0f, out, 1);
+    A.multiply(false, x_in, out);
   };
 
   auto matvec_t = [&](const float* b_in, float* out) {
-    cblas_sgemv(MYESL_CBLAS_COL_MAJOR, MYESL_CBLAS_TRANS,
-                M_int, N_int, 1.0f, A_ptr, M_int,
-                b_in, 1, 0.0f, out, 1);
+    A.multiply(true, b_in, out);
   };
 
   auto dotf = [](const float* a, const float* b, size_t len) -> double {
@@ -275,7 +247,7 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
 	throw std::invalid_argument("\n Check opts_ind, expected 3 cols\n");
   }
 
-  std::vector<float> Y(opts_field.n_cols, 0.0f);
+  std::vector<float> Y(field.size(), 0.0f);
 
   // ATy = A^T * y
   std::vector<float> ATy(n);
@@ -306,7 +278,7 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
 	   temp[j] = std::max(temp[j] - (float)lambda1, 0.0f);
 	 }
 
-	 if (n == field.n_cols)
+	 if (n == field.size())
 	 {
 		lambda2_max = computeLambda2Max_flat(temp.data(), n, weights_flat.data(), groupNum);
 	 }
@@ -371,7 +343,7 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
 		  for(int i = 1; i <= 100; i = i + 1)
 		  {
 			for (size_t j = 0; j < n; j++) x[j] = s[j] - g_pre[j] * invL;
-			overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, (float)(lambda1/L), (float)(l2_high/L), opts_ind.memptr(), opts_field.memptr(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2);
+			overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, (float)(lambda1/L), (float)(l2_high/L), opts_ind.memptr(), field.data(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2);
 			float max_abs_x = 0;
 			for (size_t j = 0; j < (size_t)n; j++) { float ax = std::abs(x[j]); if (ax > max_abs_x) max_abs_x = ax; }
 			if (max_abs_x == 0)
@@ -388,7 +360,7 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
 		  {
 			l2_target = (l2_high + l2_low) / 2.0;
 			for (size_t j = 0; j < n; j++) x[j] = s[j] - g_pre[j] * invL;
-			overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, (float)(lambda1/L), (float)(l2_target/L), opts_ind.memptr(), opts_field.memptr(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2);
+			overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, (float)(lambda1/L), (float)(l2_target/L), opts_ind.memptr(), field.data(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2);
 			float max_abs_x = 0;
 			for (size_t j = 0; j < (size_t)n; j++) { float ax = std::abs(x[j]); if (ax > max_abs_x) max_abs_x = ax; }
 			if (max_abs_x == 0)
@@ -422,7 +394,7 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
       // before it first writes x.
       for (size_t i = 0; i < n; i++) x[i] = s[i] - g_pre[i] * invL;
 
-      overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, (float)(lambda1/L), (float)(lambda2/L), opts_ind.memptr(), opts_field.memptr(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2);
+      overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, (float)(lambda1/L), (float)(lambda2/L), opts_ind.memptr(), field.data(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2);
 
       // ||x - s||^2 accumulated in one pass, without storing x - s
       double xs_sq = 0;
@@ -531,7 +503,7 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const arma::fmat& features,
 
   free(gap);
 
-  this->nz_gene_count = countNonZeroGenes(parameters, weights, opts_field);
+  this->nz_gene_count = countNonZeroGenes(parameters, weights, field);
 
   return parameters;
 }

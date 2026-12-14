@@ -1,5 +1,6 @@
 
 #include <armadillo>
+#include "feature_matrix.hpp"
 #include <stdexcept>
 
 //namespace mlpack {
@@ -21,7 +22,7 @@ class SGLassoLogisticRFP32
    * @param lambda Regularization constant for ridge regression.
    * @param intercept Whether or not to include an intercept term.
    */
-//  SGLassoLogisticRFP32(const arma::mat& features,
+//  SGLassoLogisticRFP32(const fm::FeatureMatrix& features,
 //                   const arma::rowvec& responses,
 //                   const double lambda = 0,
 //                   const bool intercept = true);
@@ -35,20 +36,11 @@ class SGLassoLogisticRFP32
    * @param lambda Regularization constant for ridge regression.
    * @param intercept Whether or not to include an intercept term.
    */
-  SGLassoLogisticRFP32(const arma::fmat& features,
+  SGLassoLogisticRFP32(const fm::FeatureMatrix& features,
                    const arma::frowvec& responses,
                    const arma::mat& weights,
                    double* lambda,
                    std::map<std::string, std::string> slep_opts,
-                   const bool intercept = true);
-
-  SGLassoLogisticRFP32(const arma::fmat& features,
-                   const arma::frowvec& responses,
-                   const arma::mat& weights,
-                   double* lambda,
-                   std::map<std::string, std::string> slep_opts,
-                   const arma::rowvec& xval_idxs,
-                   int xval_id,
                    const bool intercept = true);
 
   /**
@@ -71,7 +63,7 @@ class SGLassoLogisticRFP32
    * @param weights Observation weights (for boosting).
    * @return The least squares error after training.
    */
-  arma::fvec& Train(const arma::fmat& features,
+  arma::fvec& Train(const fm::FeatureMatrix& features,
                const arma::frowvec& responses,
                const arma::mat& weights,
                std::map<std::string, std::string> slep_opts,

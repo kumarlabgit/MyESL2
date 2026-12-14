@@ -1,35 +1,28 @@
 
 #include <armadillo>
+#include "feature_matrix.hpp"
 #include <stdexcept>
+#include <cstdint>
+#include <vector>
 
 class OLSGLassoLogisticRvFP32
 {
  public:
 
-  OLSGLassoLogisticRvFP32(const arma::fmat& features,
+  OLSGLassoLogisticRvFP32(const fm::FeatureMatrix& features,
                  const arma::frowvec& responses,
                  const arma::mat& weights,
-                 const arma::rowvec& field,
+                 const std::vector<int32_t>& field,
                  double* lambda,
                  std::map<std::string, std::string> slep_opts,
-                 const bool intercept = true);
-
-  OLSGLassoLogisticRvFP32(const arma::fmat& features,
-                 const arma::frowvec& responses,
-                 const arma::mat& weights,
-                 const arma::rowvec& field,
-                 double* lambda,
-                 std::map<std::string, std::string> slep_opts,
-                 const arma::rowvec& xval_idxs,
-                 int xval_id,
                  const bool intercept = true);
 
   OLSGLassoLogisticRvFP32() : lambda(), intercept(true) { }
 
-  arma::fvec& Train(const arma::fmat& features,
+  arma::fvec& Train(const fm::FeatureMatrix& features,
                const arma::frowvec& responses,
                const arma::mat& weights,
-               const arma::rowvec& field,
+               const std::vector<int32_t>& field,
                std::map<std::string, std::string> slep_opts,
                const bool intercept = true);
 

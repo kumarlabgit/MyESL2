@@ -2,14 +2,13 @@
 #include "sg_lasso_logisticr_fp32.hpp"
 #include "sg_lasso_helpers.hpp"
 #include "pipeline_utils.hpp"
-#include "cblas_decl.hpp"
 #include <sstream>
 #include <iomanip>
 #include <cstring>
 #include <span>
 
 
-SGLassoLogisticRFP32::SGLassoLogisticRFP32(const arma::fmat& features,
+SGLassoLogisticRFP32::SGLassoLogisticRFP32(const fm::FeatureMatrix& features,
                                    const arma::frowvec& responses,
                                    const arma::mat& weights,
                                    double* lambda,
@@ -19,23 +18,6 @@ SGLassoLogisticRFP32::SGLassoLogisticRFP32(const arma::fmat& features,
     intercept(intercept)
 {
   Train(features, responses, weights, slep_opts, intercept);
-}
-
-
-SGLassoLogisticRFP32::SGLassoLogisticRFP32(const arma::fmat& features,
-                                   const arma::frowvec& responses,
-                                   const arma::mat& weights,
-                                   double* lambda,
-                                   std::map<std::string, std::string> slep_opts,
-                                   const arma::rowvec& xval_idxs,
-                                   int xval_id,
-                                   const bool intercept) :
-    lambda(lambda),
-    intercept(intercept)
-{
-  //subset features and responses according to xval_id and xval_idxs
-  arma::uvec indices = arma::find(xval_idxs != xval_id);
-  Train(features.rows(indices), responses.elem(indices).t(), weights, slep_opts, intercept);
 }
 
 
@@ -106,7 +88,7 @@ void SGLassoLogisticRFP32::writeSparseMappedWeightsToStream(std::ofstream& Mappe
 }
 
 
-arma::fvec& SGLassoLogisticRFP32::Train(const arma::fmat& A,
+arma::fvec& SGLassoLogisticRFP32::Train(const fm::FeatureMatrix& A,
                                const arma::frowvec& responses,
                                const arma::mat& weights,
                                std::map<std::string, std::string> slep_opts,
@@ -198,8 +180,8 @@ arma::fvec& SGLassoLogisticRFP32::Train(const arma::fmat& A,
         }
   }
 
-  const size_t m = A.n_rows;
-  const size_t n = A.n_cols;
+  const size_t m = A.rows();
+  const size_t n = A.cols();
 
   arma::mat& ind = opts_ind;
 
@@ -228,23 +210,14 @@ arma::fvec& SGLassoLogisticRFP32::Train(const arma::fmat& A,
   }
 
   // ── Native flat-array implementation ─────────────────────────────────────────
-  // A is column-major (Armadillo default): A(i,j) = A_ptr[j*m + i]
-  const float* A_ptr = A.memptr();
-  const int M_int = static_cast<int>(m);
-  const int N_int = static_cast<int>(n);
-
   // Helper: out = A * x_in  (m×n × n×1 = m×1)
   auto matvec = [&](const float* x_in, float* out) {
-    cblas_sgemv(MYESL_CBLAS_COL_MAJOR, MYESL_CBLAS_NO_TRANS,
-                M_int, N_int, 1.0f, A_ptr, M_int,
-                x_in, 1, 0.0f, out, 1);
+    A.multiply(false, x_in, out);
   };
 
   // Helper: out = A^T * b_in  (n×m × m×1 = n×1)
   auto matvec_t = [&](const float* b_in, float* out) {
-    cblas_sgemv(MYESL_CBLAS_COL_MAJOR, MYESL_CBLAS_TRANS,
-                M_int, N_int, 1.0f, A_ptr, M_int,
-                b_in, 1, 0.0f, out, 1);
+    A.multiply(true, b_in, out);
   };
 
   // Convert responses to flat array

@@ -1,30 +1,22 @@
 
 #include <armadillo>
+#include "feature_matrix.hpp"
 #include <stdexcept>
 
 class SGLassoLeastRFP32
 {
  public:
 
-  SGLassoLeastRFP32(const arma::fmat& features,
+  SGLassoLeastRFP32(const fm::FeatureMatrix& features,
                    const arma::frowvec& responses,
                    const arma::mat& weights,
                    double* lambda,
                    std::map<std::string, std::string> slep_opts,
-                   const bool intercept = true);
-
-  SGLassoLeastRFP32(const arma::fmat& features,
-                   const arma::frowvec& responses,
-                   const arma::mat& weights,
-                   double* lambda,
-                   std::map<std::string, std::string> slep_opts,
-                   const arma::rowvec& xval_idxs,
-                   int xval_id,
                    const bool intercept = true);
 
   SGLassoLeastRFP32() : lambda(), intercept(true) { }
 
-  arma::fvec& Train(const arma::fmat& features,
+  arma::fvec& Train(const fm::FeatureMatrix& features,
                const arma::frowvec& responses,
                const arma::mat& weights,
                std::map<std::string, std::string> slep_opts,

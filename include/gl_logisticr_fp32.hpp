@@ -13,6 +13,7 @@
 // Use GLLogisticRFP64 for bit-exact results against MyESL.
 
 #include <armadillo>
+#include "feature_matrix.hpp"
 #include <fstream>
 #include <map>
 #include <stdexcept>
@@ -20,24 +21,15 @@
 
 class GLLogisticRFP32 {
 public:
-    GLLogisticRFP32(const arma::fmat& features,
+    GLLogisticRFP32(const fm::FeatureMatrix& features,
                     const arma::frowvec& responses,
                     const arma::mat& weights,
                     double* lambda,
                     std::map<std::string, std::string> slep_opts,
-                    const bool intercept = true);
-
-    GLLogisticRFP32(const arma::fmat& features,
-                    const arma::frowvec& responses,
-                    const arma::mat& weights,
-                    double* lambda,
-                    std::map<std::string, std::string> slep_opts,
-                    const arma::rowvec& xval_idxs,
-                    int xval_id,
                     const bool intercept = true);
 
     // Fits the model and returns the coefficients (same as Parameters()).
-    const arma::fvec& Train(const arma::fmat& features,
+    const arma::fvec& Train(const fm::FeatureMatrix& features,
                             const arma::frowvec& responses,
                             const arma::mat& weights,
                             std::map<std::string, std::string> slep_opts,

@@ -556,7 +556,7 @@ static void train_hypothesis(const pipeline::PreprocessOptions& pre_opts,
         }
 
         std::cout << "\n--- Summary ---\n";
-        std::cout << "  Features matrix: " << enc.features.n_rows << " x " << enc.features.n_cols << "\n";
+        std::cout << "  Features matrix: " << enc.matrix->rows() << " x " << enc.matrix->cols() << "\n";
         std::cout << "  Response vector: 1 x " << enc.responses.n_elem << "\n";
     } catch (const std::runtime_error& e) {
         if (std::string_view(e.what()).starts_with("max_mem_exceeded")

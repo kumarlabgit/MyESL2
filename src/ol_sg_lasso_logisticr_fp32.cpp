@@ -2,7 +2,6 @@
 #include "ol_sg_lasso_logisticr_fp32.hpp"
 #include "sg_lasso_helpers.hpp"
 #include "pipeline_utils.hpp"
-#include "cblas_decl.hpp"
 #include <sstream>
 #include <iomanip>
 #include <cstring>
@@ -10,10 +9,10 @@
 #include <span>
 
 
-OLSGLassoLogisticRvFP32::OLSGLassoLogisticRvFP32(const arma::fmat& features,
+OLSGLassoLogisticRvFP32::OLSGLassoLogisticRvFP32(const fm::FeatureMatrix& features,
                                    const arma::frowvec& responses,
                                    const arma::mat& weights,
-                                   const arma::rowvec& field,
+                                   const std::vector<int32_t>& field,
                                    double* lambda,
                                    std::map<std::string, std::string> slep_opts,
                                    const bool intercept) :
@@ -21,23 +20,6 @@ OLSGLassoLogisticRvFP32::OLSGLassoLogisticRvFP32(const arma::fmat& features,
     intercept(intercept)
 {
   Train(features, responses, weights, field, slep_opts, intercept);
-}
-
-
-OLSGLassoLogisticRvFP32::OLSGLassoLogisticRvFP32(const arma::fmat& features,
-                                   const arma::frowvec& responses,
-                                   const arma::mat& weights,
-                                   const arma::rowvec& field,
-                                   double* lambda,
-                                   std::map<std::string, std::string> slep_opts,
-                                   const arma::rowvec& xval_idxs,
-                                   int xval_id,
-                                   const bool intercept) :
-    lambda(lambda),
-    intercept(intercept)
-{
-  arma::uvec indices = arma::find(xval_idxs != xval_id);
-  Train(features.rows(indices), responses.elem(indices).t(), weights, field, slep_opts, intercept);
 }
 
 
@@ -93,10 +75,10 @@ void OLSGLassoLogisticRvFP32::writeSparseMappedWeightsToStream(std::ofstream& Ma
 }
 
 
-arma::fvec& OLSGLassoLogisticRvFP32::Train(const arma::fmat& A,
+arma::fvec& OLSGLassoLogisticRvFP32::Train(const fm::FeatureMatrix& A,
                                const arma::frowvec& responses,
                                const arma::mat& weights,
-                               const arma::rowvec& field,
+                               const std::vector<int32_t>& field,
                                std::map<std::string, std::string> slep_opts,
                                const bool intercept)
 {
@@ -188,14 +170,12 @@ arma::fvec& OLSGLassoLogisticRvFP32::Train(const arma::fmat& A,
         }
   }
 
-  const size_t m = A.n_rows;
-  const size_t n = A.n_cols;
-  const size_t F = field.n_cols;  // expanded vector size
+  const size_t m = A.rows();
+  const size_t n = A.cols();
+  const size_t F = field.size();  // expanded vector size
 
-  // Build field index (0-based)
-  std::vector<int> field_idx(F);
-  for (size_t j = 0; j < F; ++j)
-      field_idx[j] = static_cast<int>(field(j)) - 1;  // 1-based to 0-based
+  // Field index (0-based), one entry per expanded coefficient
+  const std::vector<int32_t>& field_idx = field;
 
   arma::mat& ind = opts_ind;
 
@@ -229,10 +209,6 @@ arma::fvec& OLSGLassoLogisticRvFP32::Train(const arma::fmat& A,
             << std::fixed << std::setprecision(1) << (100.0 * (F - n) / n) << "% overlap)\n";
 
   // ── Virtual-expansion matvec ─────────────────────────────────────────────────
-  const float* A_ptr = A.memptr();
-  const int M_int = static_cast<int>(m);
-  const int N_int = static_cast<int>(n);
-
   std::vector<float> x_physical(n, 0.0f);
   std::vector<float> g_physical(n);
 
@@ -241,16 +217,12 @@ arma::fvec& OLSGLassoLogisticRvFP32::Train(const arma::fmat& A,
     std::memset(x_physical.data(), 0, n * sizeof(float));
     for (size_t j = 0; j < F; ++j)
         x_physical[field_idx[j]] += x_exp[j];
-    cblas_sgemv(MYESL_CBLAS_COL_MAJOR, MYESL_CBLAS_NO_TRANS,
-                M_int, N_int, 1.0f, A_ptr, M_int,
-                x_physical.data(), 1, 0.0f, out, 1);
+    A.multiply(false, x_physical.data(), out);
   };
 
   auto matvec_t = [&](const float* b_in, float* out_exp) {
-    // BLAS on physical matrix, then gather into expanded space
-    cblas_sgemv(MYESL_CBLAS_COL_MAJOR, MYESL_CBLAS_TRANS,
-                M_int, N_int, 1.0f, A_ptr, M_int,
-                b_in, 1, 0.0f, g_physical.data(), 1);
+    // Product on physical matrix, then gather into expanded space
+    A.multiply(true, b_in, g_physical.data());
     if (out_exp)
       for (size_t j = 0; j < F; ++j)
         out_exp[j] = g_physical[field_idx[j]];

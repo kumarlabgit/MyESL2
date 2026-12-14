@@ -1,30 +1,22 @@
 
 #include <armadillo>
+#include "feature_matrix.hpp"
 #include <stdexcept>
 
 class SGLassoLogisticRFP64
 {
  public:
 
-  SGLassoLogisticRFP64(const arma::mat& features,
+  SGLassoLogisticRFP64(const fm::FeatureMatrix& features,
                    const arma::rowvec& responses,
                    const arma::mat& weights,
                    double* lambda,
                    std::map<std::string, std::string> slep_opts,
-                   const bool intercept = true);
-
-  SGLassoLogisticRFP64(const arma::mat& features,
-                   const arma::rowvec& responses,
-                   const arma::mat& weights,
-                   double* lambda,
-                   std::map<std::string, std::string> slep_opts,
-                   const arma::rowvec& xval_idxs,
-                   int xval_id,
                    const bool intercept = true);
 
   SGLassoLogisticRFP64() : lambda(), intercept(true) { }
 
-  arma::vec& Train(const arma::mat& features,
+  arma::vec& Train(const fm::FeatureMatrix& features,
                const arma::rowvec& responses,
                const arma::mat& weights,
                std::map<std::string, std::string> slep_opts,
