@@ -50,6 +50,12 @@ static inline arma::vec eppVector(arma::vec& v_in, const arma::uvec& ind, int k,
 // values as running epp() over whole-vector buffers. epp() may modify its v
 // argument (eppO flips signs and normally restores them), which now lands in
 // the scratch copy instead of the caller's buffer.
+//
+// Empty groups are skipped. They own no elements, but eplb (q >= 1e6) still
+// writes x[0] from v[0] when n == 0: with x aliasing v that stray write would
+// clobber the next group's input, and for a trailing empty group it ran past
+// the end of x. Before aliasing, the next group always overwrote it, so
+// skipping gives the same values.
 
 // Largest group length in ind; sizes the scratch buffers below.
 static inline int eppVector_max_group_len(const int* ind, int k) {
@@ -71,6 +77,7 @@ static inline void eppVector_inplace(double* x, const double* v, const int* ind,
     for (int i = 0; i < k; i++) {
         int start = ind[i];
         int len = ind[i+1] - start;
+        if (len <= 0) continue;
         std::memcpy(scratch, v + start, static_cast<size_t>(len) * sizeof(double));
         gl_logr_epph::epp(x + start, &c, iter_step, scratch, len, rho[i], p, c0);
     }
@@ -88,6 +95,7 @@ static inline void eppVector_inplace(float* x, const float* v, const int* ind,
     for (int i = 0; i < k; i++) {
         int start = ind[i];
         int len = ind[i+1] - start;
+        if (len <= 0) continue;
         double* vd = scratch;
         double* xd = scratch + len;
         for (int j = 0; j < len; j++) vd[j] = static_cast<double>(v[start + j]);
