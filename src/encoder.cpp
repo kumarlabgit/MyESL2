@@ -1,5 +1,6 @@
 #include "encoder.hpp"
 #include "fasta_parser.hpp"
+#include "packed_matrix.hpp"
 
 #include <armadillo>
 #include <algorithm>
@@ -437,8 +438,14 @@ AlignmentMeta count_pff_columns(
 }
 
 
+void CellSink::set_one(uint64_t i, uint64_t j) const
+{
+    if (packed) packed->set(i, j, 1);
+    else        (*dense)(i, j) = 1.0f;
+}
+
 bool encode_pff_into(
-    arma::fmat& features,
+    const CellSink& features,
     uint64_t col_offset,
     const std::filesystem::path& pff_path,
     const std::vector<std::string>& hyp_seq_names,
@@ -544,7 +551,7 @@ bool encode_pff_into(
             if (seq_mapping[i] < 0) continue;
             auto c = static_cast<uint8_t>(raw[static_cast<size_t>(p) * S + static_cast<uint32_t>(seq_mapping[i])]);
             int8_t ci = col_idx[c];
-            if (ci >= 0) features(i, cur_col + ci) = 1.0f;
+            if (ci >= 0) features.set_one(i, cur_col + ci);
         }
 
         // Update minor column buffer (OR across all positions)
@@ -593,7 +600,7 @@ bool encode_pff_into(
     // Write per-gene minor column
     if (has_minor_col) {
         for (uint32_t i = 0; i < N; ++i)
-            features(i, cur_col) = static_cast<float>(minor_buf[i]);
+            if (minor_buf[i]) features.set_one(i, cur_col);
         ++cur_col;
     }
 
@@ -601,7 +608,7 @@ bool encode_pff_into(
     for (size_t tier = 0; tier < NUM_TIERED_MINOR_TIERS; ++tier) {
         if (!tiered_minor_active[tier]) continue;
         for (uint32_t i = 0; i < N; ++i)
-            features(i, cur_col) = static_cast<float>(tiered_bufs[tier][i]);
+            if (tiered_bufs[tier][i]) features.set_one(i, cur_col);
         ++cur_col;
     }
 

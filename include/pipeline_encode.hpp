@@ -62,6 +62,10 @@ struct EncodeOptions {
     // normalize fold by fold. Fitting on the whole dataset here would let every
     // fold's model be shaped by the samples it is about to be tested on.
     bool        normalize_per_fold = false;
+    // How the matrix is held: "dense" (4 or 8 bytes per cell), "packed" (2 bits
+    // per cell; FASTA, and VCF with at most three nonzero genotype values), or
+    // "auto", which is dense for now.
+    std::string matrix_storage = "auto";
 };
 
 EncodeResult encode(const EncodeOptions& opts);

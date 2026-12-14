@@ -54,6 +54,13 @@ static void validate_het_mode(const std::string& mode, const std::string& dataty
         throw std::runtime_error("--het-mode requires --datatype vcf");
 }
 
+// Whether the data can be packed is known only once it is encoded; encode checks.
+static void validate_matrix_storage(const std::string& storage) {
+    if (storage != "auto" && storage != "dense" && storage != "packed")
+        throw std::runtime_error(
+            "--matrix-storage must be one of: auto, dense, packed (got '" + storage + "')");
+}
+
 static std::unordered_set<std::string> load_dropout_labels(const char* path) {
     std::ifstream df(path);
     if (!df) throw std::runtime_error("Cannot open dropout file: " + std::string(path));
@@ -200,6 +207,14 @@ void print_help_train(const char* prog_name) {
         "    --write-features-transposed <path>  write transposed feature matrix to file\n"
         "    --max-mem <bytes>            abort if estimated feature matrix exceeds this size (default: 8589934592)\n"
         "      --param disable_mc=1       warn instead of aborting when max_mem is exceeded\n"
+        "    --matrix-storage <mode>      how the feature matrix is held in memory:\n"
+        "                                   dense  4 bytes per cell (8 with --precision fp64)\n"
+        "                                   packed 2 bits per cell, decoded as the solver\n"
+        "                                          reads it. FASTA input, and VCF input with\n"
+        "                                          at most three nonzero genotype values (all\n"
+        "                                          diploid and triploid data); not numeric.\n"
+        "                                          Results match dense to rounding.\n"
+        "                                   auto   dense (default)\n"
         "    --adaptive-sparsification    on max_mem_exceeded, run adaptive sparsification\n"
         "    --adaptive-lambda-grid <l1_spec> <l2_spec>\n"
         "                                 lambda grid for exploration combos (min,max,step each)\n"
@@ -298,7 +313,8 @@ void print_help_drphylo(const char* prog_name) {
         "    --auto-bit-ct, --drop-major-allele, --minor-column\n"
         "    --class-bal, --cache-dir, --min-minor, --threads, --dlt, --datatype\n"
         "    --feature-normalize  (numeric/vcf input only; see train help)\n"
-        "    --het-mode           (--datatype vcf only; see train help)\n";
+        "    --het-mode           (--datatype vcf only; see train help)\n"
+        "    --matrix-storage     (see train help)\n";
 }
 
 void print_help_aim(const char* prog_name) {
@@ -319,7 +335,8 @@ void print_help_aim(const char* prog_name) {
         "    --auto-bit-ct, --drop-major-allele, --minor-column\n"
         "    --class-bal, --cache-dir, --min-minor, --threads, --dlt, --datatype\n"
         "    --feature-normalize  (numeric/vcf input only; see train help)\n"
-        "    --het-mode           (--datatype vcf only; see train help)\n";
+        "    --het-mode           (--datatype vcf only; see train help)\n"
+        "    --matrix-storage     (see train help)\n";
 }
 
 void print_help_psc(const char* prog_name) {
@@ -689,6 +706,7 @@ int run_train(int argc, char* argv[]) {
         else if (arg == "--write-features"           && i+1<argc) enc_opts.write_features_path = argv[++i];
         else if (arg == "--write-features-transposed"&& i+1<argc) enc_opts.write_features_transposed_path = argv[++i];
         else if (arg == "--max-mem"     && i+1<argc) enc_opts.max_mem = std::stoull(argv[++i]);
+        else if (arg == "--matrix-storage" && i+1<argc) enc_opts.matrix_storage = argv[++i];
         else if (arg == "--adaptive-sparsification") train_opts.adaptive_sparsification = true;
         else if (arg == "--adaptive-lambda-grid" && i+2<argc) {
             train_opts.adaptive_l1_spec = argv[++i];
@@ -704,6 +722,7 @@ int run_train(int argc, char* argv[]) {
     if (train_opts.params.count("disable_mc") && train_opts.params.at("disable_mc") == "1")
         enc_opts.disable_mc = true;
 
+    validate_matrix_storage(enc_opts.matrix_storage);
     if (enc_opts.feature_normalize == "auto")
         enc_opts.feature_normalize = (pre_opts.datatype == "numeric") ? "slep" : "none";
     if (enc_opts.feature_normalize != "none") {
@@ -1168,6 +1187,7 @@ int run_drphylo(int argc, char* argv[]) {
         else if (arg == "--minor-column") enc_opts_base.minor_column = true;
         else if (arg == "--tiered-minor-col") enc_opts_base.tiered_minor_col = true;
         else if (arg == "--max-mem"           && i+1<argc) enc_opts_base.max_mem = std::stoull(argv[++i]);
+        else if (arg == "--matrix-storage"    && i+1<argc) enc_opts_base.matrix_storage = argv[++i];
         else if (arg == "--group-penalty-type" && i+1<argc) train_opts_base.group_penalty_type = argv[++i];
         else if (arg == "--initial-gp-value"   && i+1<argc) train_opts_base.initial_gp_value = std::stod(argv[++i]);
         else if (arg == "--final-gp-value"     && i+1<argc) train_opts_base.final_gp_value   = std::stod(argv[++i]);
@@ -1175,6 +1195,7 @@ int run_drphylo(int argc, char* argv[]) {
         else if (arg == "--feature-normalize"  && i+1<argc) enc_opts_base.feature_normalize = argv[++i];
         else std::cerr << "Warning: unknown drphylo argument '" << arg << "', ignoring\n";
     }
+    validate_matrix_storage(enc_opts_base.matrix_storage);
     if (enc_opts_base.feature_normalize == "auto")
         enc_opts_base.feature_normalize = (pre_opts.datatype == "numeric") ? "slep" : "none";
     if (enc_opts_base.feature_normalize != "none") {
@@ -1438,6 +1459,7 @@ int run_aim(int argc, char* argv[]) {
         else if (arg == "--tiered-minor-col") enc_opts_base.tiered_minor_col = true;
         else if (arg == "--auto-bit-ct"    && i+1<argc) enc_opts_base.auto_bit_ct = std::stod(argv[++i]);
         else if (arg == "--max-mem"         && i+1<argc) enc_opts_base.max_mem = std::stoull(argv[++i]);
+        else if (arg == "--matrix-storage"  && i+1<argc) enc_opts_base.matrix_storage = argv[++i];
         else if (arg == "--group-penalty-type" && i+1<argc) train_opts_base.group_penalty_type = argv[++i];
         else if (arg == "--initial-gp-value"   && i+1<argc) train_opts_base.initial_gp_value = std::stod(argv[++i]);
         else if (arg == "--final-gp-value"     && i+1<argc) train_opts_base.final_gp_value   = std::stod(argv[++i]);
@@ -1445,6 +1467,7 @@ int run_aim(int argc, char* argv[]) {
         else if (arg == "--feature-normalize"  && i+1<argc) enc_opts_base.feature_normalize = argv[++i];
         else std::cerr << "Warning: unknown aim argument '" << arg << "', ignoring\n";
     }
+    validate_matrix_storage(enc_opts_base.matrix_storage);
     if (enc_opts_base.feature_normalize == "auto")
         enc_opts_base.feature_normalize = (pre_opts.datatype == "numeric") ? "slep" : "none";
     if (enc_opts_base.feature_normalize != "none") {

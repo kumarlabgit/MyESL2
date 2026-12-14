@@ -4,6 +4,7 @@
 #include "process_log.hpp"
 #include "encoder.hpp"
 #include "feature_normalize.hpp"
+#include "packed_matrix.hpp"
 #include "input_detection.hpp"
 #include "numeric_parser.hpp"
 #include "fasta_parser.hpp"
@@ -195,7 +196,9 @@ EncodeResult encode(const EncodeOptions& opts)
 
     uint64_t total_cols = 0;
     int n_aligned = 0, failed_count = 0;
-    arma::fmat features;
+    // The encoded matrix, dense or packed, in float until step 10.
+    std::unique_ptr<fm::FeatureMatrix> matrix;
+    const bool want_packed = (opts.matrix_storage == "packed");
     arma::mat alg_table;
     std::vector<std::string> all_missing;
     std::vector<std::string> all_stems_ordered;
@@ -236,9 +239,12 @@ EncodeResult encode(const EncodeOptions& opts)
     };
     constexpr uint64_t label_to_col_per_entry = 160;
     constexpr uint64_t baseline_bytes = uint64_t(30) << 20; // 30 MB
+    auto matrix_bytes = [&](uint64_t cols, uint32_t samples) -> uint64_t {
+        return want_packed ? fm::PackedMatrix::bytes_for(samples, cols)
+                           : cols * samples * elem_size;
+    };
     auto estimate_peak_mem = [&](uint64_t cols, uint32_t samples) -> uint64_t {
-        uint64_t matrix = cols * samples * elem_size;
-        return matrix + solver_per_thread(cols, samples) * solver_threads
+        return matrix_bytes(cols, samples) + solver_per_thread(cols, samples) * solver_threads
              + cols * label_to_col_per_entry + baseline_bytes;
     };
 
@@ -247,6 +253,9 @@ EncodeResult encode(const EncodeOptions& opts)
         // Both cache formats share the PNF on-disk layout, so assembly is
         // identical; VCF additionally runs the allele-column filter below.
         const bool is_vcf = (pre.datatype == "vcf");
+        if (want_packed && !is_vcf)
+            throw std::runtime_error(
+                "--matrix-storage packed needs FASTA or VCF input; numeric input is always dense");
         const char* cache_ext = is_vcf ? ".vnf" : ".pnf";
         std::vector<fs::path> pnf_paths;
         for (auto& tab_path : all_fasta_paths) {
@@ -293,7 +302,7 @@ EncodeResult encode(const EncodeOptions& opts)
                            done_count * 10 >= next_pct * total_files) {
                         uint64_t est_cols = running_cols * static_cast<uint64_t>(total_files)
                                             / static_cast<uint64_t>(done_count);
-                        uint64_t est_matrix = est_cols * static_cast<uint64_t>(N) * elem_size;
+                        uint64_t est_matrix = matrix_bytes(est_cols, N);
                         uint64_t est_bytes  = estimate_peak_mem(est_cols, N);
                         if (next_pct == 1) first_estimate = est_bytes;
                         std::cout << "  [" << (next_pct * 10) << "%] Estimated peak memory: "
@@ -483,7 +492,7 @@ EncodeResult encode(const EncodeOptions& opts)
             ++n_aligned;
         }
         {
-            uint64_t actual_matrix = total_cols * static_cast<uint64_t>(N) * elem_size;
+            uint64_t actual_matrix = matrix_bytes(total_cols, N);
             uint64_t actual_peak  = estimate_peak_mem(total_cols, N);
             std::cout << "  Peak memory: " << fmt_bytes(actual_peak)
                       << " (matrix " << fmt_bytes(actual_matrix)
@@ -498,8 +507,46 @@ EncodeResult encode(const EncodeOptions& opts)
         for (size_t ri = 0; ri < num_results.size(); ++ri)
             if (!num_results[ri].failed) num_col_counts[ri] = num_results[ri].columns.size();
 
-        features.zeros(N, total_cols);
-        {
+        if (want_packed) {
+            // Packing needs every genotype value in one table of at most four,
+            // 0 included: 0, 0.5 and 1 for diploid dosage, 0 and 1 for the other
+            // het modes, thirds for triploid dosage.
+            auto collect_values = [&]() {
+                std::vector<float> distinct{0.0f};
+                for (auto& nr : num_results) {
+                    if (nr.failed) continue;
+                    for (auto& col : nr.columns)
+                        for (float v : col)
+                            if (std::find(distinct.begin(), distinct.end(), v) == distinct.end()) {
+                                distinct.push_back(v);
+                                if (distinct.size() > 4) return distinct;
+                            }
+                }
+                return distinct;
+            };
+            auto table = fm::packed_value_table(collect_values());
+            if (!table)
+                throw std::runtime_error(
+                    "--matrix-storage packed: the VCF genotypes take more than three nonzero "
+                    "values (diploid dosage takes two, 0.5 and 1), and two bits hold at most "
+                    "three plus 0. Use --matrix-storage dense.");
+            auto packed = std::make_unique<fm::PackedMatrix>(N, total_cols, *table);
+            uint64_t col_offset = 0;
+            for (size_t ri = 0; ri < num_results.size(); ++ri) {
+                auto& nr = num_results[ri];
+                if (nr.failed) continue;
+                size_t ncols = num_col_counts[ri];
+                for (size_t j = 0; j < ncols; ++j)
+                    for (uint32_t si = 0; si < N; ++si) {
+                        const int code = fm::packed_code(*table, nr.columns[j][si]);
+                        if (code > 0) packed->set(si, col_offset + j, static_cast<uint8_t>(code));
+                    }
+                { decltype(nr.columns) tmp; tmp.swap(nr.columns); } // free after copy
+                col_offset += ncols;
+            }
+            matrix = std::move(packed);
+        } else {
+            arma::fmat features(N, total_cols, arma::fill::zeros);
             uint64_t col_offset = 0;
             for (size_t ri = 0; ri < num_results.size(); ++ri) {
                 auto& nr = num_results[ri];
@@ -511,6 +558,7 @@ EncodeResult encode(const EncodeOptions& opts)
                 { decltype(nr.columns) tmp; tmp.swap(nr.columns); } // free after copy
                 col_offset += ncols;
             }
+            matrix = std::make_unique<fm::DenseMatrix<float>>(std::move(features));
         }
 
         // Optional column-wise feature normalization. Fitted on the rows class
@@ -523,8 +571,8 @@ EncodeResult encode(const EncodeOptions& opts)
             std::cout << "\nFeature normalization: mode=" << mode
                       << ", " << total_cols << " column(s)\n";
 
-            auto norm = feature_normalize::fit(features, mode, balanced_rows);
-            if (!opts.normalize_per_fold) feature_normalize::apply(features, norm);
+            auto norm = fm::fit_normalization(*matrix, mode, balanced_rows);
+            if (!opts.normalize_per_fold) matrix->normalize(norm);
 
             {
                 std::ofstream nf(opts.output_dir / "feature_normalization.txt");
@@ -732,7 +780,7 @@ EncodeResult encode(const EncodeOptions& opts)
                            done_count * 10 >= next_pct * total_encode) {
                         uint64_t est_cols = running_cols * static_cast<uint64_t>(total_encode)
                                             / static_cast<uint64_t>(done_count);
-                        uint64_t est_matrix = est_cols * static_cast<uint64_t>(N) * elem_size;
+                        uint64_t est_matrix = matrix_bytes(est_cols, N);
                         uint64_t est_bytes  = estimate_peak_mem(est_cols, N);
                         if (next_pct == 1) first_estimate = est_bytes;
                         std::cout << "  [" << (next_pct * 10) << "%] Estimated peak memory: "
@@ -825,7 +873,7 @@ EncodeResult encode(const EncodeOptions& opts)
         }
 
         {
-            uint64_t actual_matrix = total_cols * static_cast<uint64_t>(N) * elem_size;
+            uint64_t actual_matrix = matrix_bytes(total_cols, N);
             uint64_t actual_peak  = estimate_peak_mem(total_cols, N);
             std::cout << "  Peak memory: " << fmt_bytes(actual_peak)
                       << " (matrix " << fmt_bytes(actual_matrix)
@@ -929,7 +977,15 @@ EncodeResult encode(const EncodeOptions& opts)
 
         // ======== Pass 2: Encode directly into features matrix ========
         std::cout << "  Pass 2: encoding into matrix...\n";
-        features.zeros(N, total_cols);
+        // FASTA cells are 0 or 1, so packed storage needs only codes 0 and 1.
+        arma::fmat dense;
+        std::unique_ptr<fm::PackedMatrix> packed;
+        if (want_packed)
+            packed = std::make_unique<fm::PackedMatrix>(
+                N, total_cols, std::array<float, 4>{0.0f, 1.0f, 0.0f, 0.0f});
+        else
+            dense.zeros(N, total_cols);
+        const encoder::CellSink sink{want_packed ? nullptr : &dense, packed.get()};
         pipeline_utils::log_rss("after matrix allocation");
         {
             std::mutex queue_mutex, print_mutex;
@@ -951,7 +1007,7 @@ EncodeResult encode(const EncodeOptions& opts)
                     }
                     try {
                         encoder::encode_pff_into(
-                            features, col_offsets[idx],
+                            sink, col_offsets[idx],
                             pff_paths[idx], hyp_seq_names, min_minor,
                             opts.drop_major, opts.dropout_labels, skip_x,
                             metas[idx].has_minor_col, metas[idx].tiered_minor_active);
@@ -976,6 +1032,8 @@ EncodeResult encode(const EncodeOptions& opts)
             for (unsigned int i = 0; i < tc; ++i) threads.emplace_back(encode_worker);
             for (auto& t : threads) t.join();
         }
+        if (packed) matrix = std::move(packed);
+        else        matrix = std::make_unique<fm::DenseMatrix<float>>(std::move(dense));
 
         // Build alignment table and group table
         std::cout << "\nWriting alignment table...\n";
@@ -1090,9 +1148,9 @@ EncodeResult encode(const EncodeOptions& opts)
     // ----------------------------------------------------------------
     // 7. Write feature matrix to file if requested
     // ----------------------------------------------------------------
-    auto cell = [&](arma::uword r, arma::uword c) {
-        return deferred_norm ? feature_normalize::value(features(r, c), *deferred_norm, c)
-                             : features(r, c);
+    auto cell = [&](uint64_t r, uint64_t c) {
+        return deferred_norm ? feature_normalize::value(matrix->value(r, c), *deferred_norm, c)
+                             : matrix->value(r, c);
     };
     auto write_fmat = [&](const std::string& path, bool transposed) {
         std::ofstream out(path);
@@ -1101,20 +1159,20 @@ EncodeResult encode(const EncodeOptions& opts)
             return;
         }
         if (!transposed) {
-            std::cout << "Writing feature matrix (" << features.n_rows
-                      << " x " << features.n_cols << ") -> " << path << '\n';
-            for (arma::uword r = 0; r < features.n_rows; ++r) {
-                for (arma::uword c = 0; c < features.n_cols; ++c) {
+            std::cout << "Writing feature matrix (" << matrix->rows()
+                      << " x " << matrix->cols() << ") -> " << path << '\n';
+            for (uint64_t r = 0; r < matrix->rows(); ++r) {
+                for (uint64_t c = 0; c < matrix->cols(); ++c) {
                     if (c > 0) out << ',';
                     out << cell(r, c);
                 }
                 out << '\n';
             }
         } else {
-            std::cout << "Writing transposed feature matrix (" << features.n_cols
-                      << " x " << features.n_rows << ") -> " << path << '\n';
-            for (arma::uword c = 0; c < features.n_cols; ++c) {
-                for (arma::uword r = 0; r < features.n_rows; ++r) {
+            std::cout << "Writing transposed feature matrix (" << matrix->cols()
+                      << " x " << matrix->rows() << ") -> " << path << '\n';
+            for (uint64_t c = 0; c < matrix->cols(); ++c) {
+                for (uint64_t r = 0; r < matrix->rows(); ++r) {
                     if (r > 0) out << ',';
                     out << cell(r, c);
                 }
@@ -1134,15 +1192,13 @@ EncodeResult encode(const EncodeOptions& opts)
 
     if (!balanced_rows.empty()) {
         const uint32_t n_kept = static_cast<uint32_t>(balanced_rows.size());
-        arma::fmat new_features(n_kept, features.n_cols);
         std::vector<float>       new_hyp_values(n_kept);
         std::vector<std::string> new_seq_names(n_kept);
         for (uint32_t i = 0; i < n_kept; ++i) {
-            new_features.row(i) = features.row(balanced_rows[i]);
             new_hyp_values[i]   = hyp_values[balanced_rows[i]];
             new_seq_names[i]    = hyp_seq_names[balanced_rows[i]];
         }
-        features      = std::move(new_features);
+        matrix        = matrix->subset_rows(balanced_rows);
         hyp_values    = std::move(new_hyp_values);
         hyp_seq_names = std::move(new_seq_names);
         N = n_kept;
@@ -1180,10 +1236,12 @@ EncodeResult encode(const EncodeOptions& opts)
     // 10. Populate and return result
     // ----------------------------------------------------------------
     EncodeResult result;
-    // An fp64 run converts the matrix to double here, once, rather than in every
-    // solver call.
-    result.matrix             = fm::make_dense(std::move(features),
-                                               opts.precision == regression::Precision::FP64);
+    // An fp64 run converts a dense matrix to double here, once, rather than in
+    // every solver call.
+    result.matrix             = fm::in_precision(std::move(matrix),
+                                                 opts.precision == regression::Precision::FP64);
+    std::cout << "Feature matrix storage: " << result.matrix->storage() << ", "
+              << fmt_bytes(result.matrix->bytes()) << "\n";
     if (deferred_norm) result.fold_normalize = opts.feature_normalize;
     result.responses          = std::move(responses);
     result.alg_table          = std::move(alg_table);
@@ -1202,13 +1260,13 @@ EncodeResult encode(const EncodeOptions& opts)
     result.group_var_site_counts = std::move(group_var_site_counts);
     result.group_feature_lengths = std::move(group_feature_lengths);
 
-    double matrix_mb = static_cast<double>(
-        static_cast<uint64_t>(N) * total_cols * sizeof(float)) / (1 << 20);
+    double matrix_mb = static_cast<double>(result.matrix->bytes()) / (1 << 20);
     std::ostringstream plog_m;
     plog_m << std::fixed << std::setprecision(2);
     plog_m << "samples = "   << N          << "\n"
            << "features = "  << total_cols  << "\n"
-           << "matrix_mb = " << matrix_mb   << "\n";
+           << "matrix_mb = " << matrix_mb   << "\n"
+           << "matrix_storage = " << result.matrix->storage() << "\n";
     plog.finish(plog_m.str());
     return result;
 

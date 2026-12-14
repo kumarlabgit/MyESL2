@@ -56,7 +56,7 @@ TaskSpec spec_for(const std::string& task_type) {
             "class-bal", "dropout", "write-features", "write-features-transposed",
             "max-mem", "adaptive-sparsification", "adaptive-lambda-grid", "het-mode",
             "group-penalty-type", "initial-gp-value", "final-gp-value", "gp-step",
-            "feature-normalize", "no-evaluate",
+            "feature-normalize", "no-evaluate", "matrix-storage",
         };
     } else if (task_type == "evaluate") {
         // evaluate has two layouts (single-model / from-run). Handled specially below.
@@ -90,7 +90,7 @@ TaskSpec spec_for(const std::string& task_type) {
             "auto-bit-ct", "drop-major-allele", "minor-column", "tiered-minor-col",
             "max-mem",
             "group-penalty-type", "initial-gp-value", "final-gp-value", "gp-step",
-            "feature-normalize",
+            "feature-normalize", "matrix-storage",
         };
     } else if (task_type == "aim") {
         s.positionals = {"list_path", "hypothesis_path", "output_dir"};
@@ -110,7 +110,7 @@ TaskSpec spec_for(const std::string& task_type) {
             "class-bal", "drop-major-allele", "minor-column", "tiered-minor-col",
             "auto-bit-ct", "max-mem", "het-mode",
             "group-penalty-type", "initial-gp-value", "final-gp-value", "gp-step",
-            "feature-normalize",
+            "feature-normalize", "matrix-storage",
         };
     } else if (task_type == "psc") {
         s.positionals = {"alignments_dir", "output_dir"};

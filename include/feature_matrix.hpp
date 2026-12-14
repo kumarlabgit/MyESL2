@@ -158,6 +158,8 @@ public:
     std::string storage() const override { return "dense"; }
 
     const arma::Mat<T>& mat() const { return m_; }
+    /// Give up the values, leaving this matrix empty.
+    arma::Mat<T> take() { return std::move(m_); }
 
 private:
     // The exact call each solver made on its own matrix before this interface
@@ -184,6 +186,20 @@ inline std::unique_ptr<FeatureMatrix> make_dense(arma::fmat&& m, bool fp64)
     arma::mat d = arma::conv_to<arma::mat>::from(m);
     m.reset();
     return std::make_unique<DenseMatrix<double>>(std::move(d));
+}
+
+/// The matrix a run multiplies, in its precision. Encode builds, normalizes and
+/// balances a dense matrix in float; an fp64 run converts it here, once. A
+/// packed matrix decodes to either precision and is returned as is.
+inline std::unique_ptr<FeatureMatrix> in_precision(std::unique_ptr<FeatureMatrix> m, bool fp64)
+{
+    if (!fp64) return m;
+    if (auto* dense = dynamic_cast<DenseMatrix<float>*>(m.get())) {
+        arma::fmat f = dense->take();
+        m.reset();
+        return make_dense(std::move(f), true);
+    }
+    return m;
 }
 
 } // namespace fm

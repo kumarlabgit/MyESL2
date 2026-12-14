@@ -36,6 +36,7 @@ set(SOURCES
     src/gl_logisticr_fp64.cpp
     src/numeric_parser.cpp
     src/vcf_parser.cpp
+    src/packed_matrix.cpp
     src/visualizer.cpp
     src/newick.cpp
     src/pipeline_preprocess.cpp

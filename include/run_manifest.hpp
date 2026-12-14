@@ -9,7 +9,7 @@
 // preprocess_config alone is not enough: it carries eight preprocess fields and
 // says nothing about method, lambdas, folds, penalties or encode options.
 //
-// Keys fall into three classes:
+// Keys fall into four classes:
 //
 //   identity     Compared on resume. A difference means the models would not be
 //                mutually consistent, so the resume is refused (overridable
@@ -22,6 +22,12 @@
 //                unconditionally -- --resume-force cannot override it, because
 //                the result would be silently wrong rather than merely
 //                suspicious.
+//
+//   encoded      Facts settled by encode, such as how the matrix is stored.
+//                Treated like identity keys, but compared only after encode,
+//                since the pre-encode check cannot know them yet. Dense and
+//                packed storage give results that differ at rounding level, so
+//                one run must not mix them.
 //
 //   info         Recorded for provenance but never compared: thread counts,
 //                memory ceilings and cache location do not change any model.
@@ -54,6 +60,15 @@ namespace fs = std::filesystem;
 /// file stays a plain key=value table with no separate schema to keep in sync.
 inline bool is_layout_key(const std::string& k) { return k.rfind("layout.", 0) == 0; }
 inline bool is_info_key  (const std::string& k) { return k.rfind("info.",   0) == 0; }
+inline bool is_encoded_key(const std::string& k) { return k.rfind("encoded.", 0) == 0; }
+
+/// The value a key implicitly had in manifests written before it existed, or
+/// nullptr if an older manifest's lack of it should count as a change.
+inline const char* implicit_value(const std::string& k)
+{
+    if (k == "encoded.matrix_storage") return "dense";
+    return nullptr;
+}
 
 using Manifest = std::map<std::string, std::string>;
 
@@ -88,17 +103,18 @@ struct Diff {
 };
 
 /// Describe how `now` departs from `stored`, ignoring info.* keys. A key present
-/// in one and missing from the other counts as changed.
+/// in one and missing from the other counts as changed, unless the missing side
+/// is an older manifest and the key's implicit value matches.
 ///
 /// `include_layout` is false for the pre-encode check, where `now` does not yet
-/// carry layout fingerprints; including them then would report every one as
-/// removed. The post-encode check passes true.
+/// carry layout fingerprints or encoded facts; including them then would report
+/// every one as removed. The post-encode check passes true.
 inline Diff compare(const Manifest& stored, const Manifest& now, bool include_layout)
 {
     Diff d;
     auto note = [&](const std::string& k, const std::string& a, const std::string& b) {
         if (is_info_key(k)) return;
-        if (is_layout_key(k) && !include_layout) return;
+        if ((is_layout_key(k) || is_encoded_key(k)) && !include_layout) return;
         std::string line = k + ": " + (a.empty() ? "(unset)" : a)
                              + " -> " + (b.empty() ? "(unset)" : b);
         if (is_layout_key(k)) d.layout.push_back(line);
@@ -109,8 +125,11 @@ inline Diff compare(const Manifest& stored, const Manifest& now, bool include_la
         if (it == now.end())      note(k, v, "");
         else if (it->second != v) note(k, v, it->second);
     }
-    for (const auto& [k, v] : now)
-        if (!stored.count(k)) note(k, "", v);
+    for (const auto& [k, v] : now) {
+        if (stored.count(k)) continue;
+        const char* implicit = implicit_value(k);
+        if (!implicit || v != implicit) note(k, "", v);
+    }
     return d;
 }
 
@@ -147,12 +166,16 @@ inline void enforce(const fs::path& output_dir, const Manifest& now,
                "or train into a fresh output directory.";
         throw std::runtime_error(msg);
     }
-    // Announced once, on the pre-encode pass; the post-encode pass re-checks the
-    // same identity keys and would otherwise repeat itself verbatim.
-    if (!include_layout) {
-        std::cerr << "Warning: --resume-force overriding " << d.identity.size()
+    // Each override is announced once: identity keys on the pre-encode pass,
+    // which the post-encode pass re-checks and would otherwise repeat verbatim,
+    // and encoded facts on the post-encode pass, the first that sees them.
+    std::vector<std::string> announce;
+    for (const auto& l : d.identity)
+        if (is_encoded_key(l) == include_layout) announce.push_back(l);
+    if (!announce.empty()) {
+        std::cerr << "Warning: --resume-force overriding " << announce.size()
                   << " changed setting(s):\n";
-        for (const auto& l : d.identity) std::cerr << "  " << l << "\n";
+        for (const auto& l : announce) std::cerr << "  " << l << "\n";
     }
 }
 
@@ -241,9 +264,11 @@ inline Manifest build(const pipeline::PreprocessOptions& pre,
     return m;
 }
 
-/// Fingerprints of the assembled matrix. Only meaningful after encode has run.
+/// Fingerprints of the assembled matrix, and how it is stored. Only meaningful
+/// after encode has run.
 inline void add_layout(Manifest& m, const pipeline::EncodeResult& enc)
 {
+    m["encoded.matrix_storage"]  = enc.matrix->storage();
     m["layout.combined_map"]     = pipeline_utils::hex64(pipeline_utils::hash_file(enc.combined_map_path));
     m["layout.alignment_table"]  = pipeline_utils::hex64(pipeline_utils::hash_file(enc.alignment_table_path));
     m["layout.samples"]          = std::to_string(enc.N);

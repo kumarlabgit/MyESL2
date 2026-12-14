@@ -10,6 +10,7 @@
 
 // Forward declare arma::fmat to avoid pulling in full Armadillo header
 namespace arma { template<typename eT> class Mat; typedef Mat<float> fmat; }
+namespace fm { class PackedMatrix; }
 
 namespace encoder {
 
@@ -99,13 +100,23 @@ AlignmentMeta count_pff_columns(
     bool tiered_minor_col = false
 );
 
+// Where pass 2 writes: a dense matrix, or a packed one whose code 1 is 1.0. Both
+// start all zero and the encoder only ever writes 1s, so they hold the same cells.
+// Each gene's columns are written by one thread; packed columns never share a
+// byte, so concurrent genes need no locking in either form.
+struct CellSink {
+    arma::fmat*       dense  = nullptr;
+    fm::PackedMatrix* packed = nullptr;
+    void set_one(uint64_t i, uint64_t j) const;
+};
+
 // Pass 2: Re-read PFF and encode directly into a pre-allocated features matrix.
-// Writes columns starting at features(0, col_offset).
+// Writes columns starting at column col_offset.
 // If has_minor_col is true, writes an extra per-gene minor column (OR of all minor alleles).
 // If tiered_minor_active[tier] is true, writes a per-gene tiered column for that tier.
 // Returns false on failure (same gene that would set failed=true in pass 1).
 bool encode_pff_into(
-    arma::fmat& features,
+    const CellSink& features,
     uint64_t col_offset,
     const std::filesystem::path& pff_path,
     const std::vector<std::string>& hyp_seq_names,
