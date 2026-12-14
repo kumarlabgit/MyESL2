@@ -71,7 +71,7 @@ class SGLassoLogisticRFP32
    * @param weights Observation weights (for boosting).
    * @return The least squares error after training.
    */
-  arma::frowvec& Train(const arma::fmat& features,
+  arma::fvec& Train(const arma::fmat& features,
                const arma::frowvec& responses,
                const arma::mat& weights,
                std::map<std::string, std::string> slep_opts,

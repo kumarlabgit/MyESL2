@@ -5,6 +5,7 @@
 #include <sstream>
 #include <iomanip>
 #include <cstring>
+#include <span>
 
 
 SGLassoLogisticRFP64::SGLassoLogisticRFP64(const arma::mat& features,
@@ -104,7 +105,7 @@ void SGLassoLogisticRFP64::writeSparseMappedWeightsToStream(std::ofstream& Mappe
 }
 
 
-arma::rowvec& SGLassoLogisticRFP64::Train(const arma::mat& A,
+arma::vec& SGLassoLogisticRFP64::Train(const arma::mat& A,
                                const arma::rowvec& responses,
                                const arma::mat& weights,
                                std::map<std::string, std::string> slep_opts,
@@ -245,13 +246,6 @@ arma::rowvec& SGLassoLogisticRFP64::Train(const arma::mat& A,
                 b_in, 1, 0.0, out, 1);
   };
 
-  // Helper: double dot product
-  auto dotf = [](const double* a, const double* b, size_t len) -> double {
-    double sum = 0;
-    for (size_t i = 0; i < len; i++) sum += a[i] * b[i];
-    return sum;
-  };
-
   // Convert responses to flat array
   std::vector<double> y(m);
   for (size_t i = 0; i < m; i++) y[i] = responses(i);
@@ -342,8 +336,9 @@ arma::rowvec& SGLassoLogisticRFP64::Train(const arma::mat& A,
 	 lambda2 = lambda2 * lambda2_max;
   }
 
-  // Initial state
-  std::vector<double> x(n, 0.0);
+  // Initial state. x lives in parameters, so the result needs no final copy.
+  parameters.zeros(n);
+  const std::span<double> x(parameters.memptr(), n);
   double c = std::log(m1/m2);
   std::vector<double> Ax(m, 0.0);  // A * x = 0 initially
 
@@ -354,7 +349,8 @@ arma::rowvec& SGLassoLogisticRFP64::Train(const arma::mat& A,
   std::vector<double> weighty(m);
   for (size_t i = 0; i < m; i++) weighty[i] = sw[i] * y[i];
 
-  std::vector<double> xp(n, 0.0);
+  // xxp holds x - xp, except between the save and the difference update
+  // below, where it holds the previous x (xp).
   std::vector<double> Axp(m, 0.0);
   std::vector<double> xxp(n, 0.0);
   double cp = c, ccp = 0;
@@ -362,7 +358,7 @@ arma::rowvec& SGLassoLogisticRFP64::Train(const arma::mat& A,
 
   // Working vectors
   double beta, sc, gc, fun_s, fun_x, l_sum, r_sum, tree_norm;
-  std::vector<double> s(n), v(n), As(m), g(n), aa(m), bb(m), prob(m);
+  std::vector<double> s(n), As(m), g(n), aa(m), bb(m), prob(m);
   std::vector<double> ValueL(opts_maxIter);
   std::vector<double> funVal(opts_maxIter);
 
@@ -407,25 +403,31 @@ arma::rowvec& SGLassoLogisticRFP64::Train(const arma::mat& A,
     // g = A^T * b
     matvec_t(b_vec.data(), g.data());
 
-    // Save
-    std::memcpy(xp.data(), x.data(), n * sizeof(double));
+    // Save. The extrapolation above has consumed xxp, so it can hold xp.
+    std::memcpy(xxp.data(), x.data(), n * sizeof(double));
     std::memcpy(Axp.data(), Ax.data(), m * sizeof(double));
     cp = c;
 
     // Line search
     while (true)
     {
-      // v = s - g/L;  c = sc - gc/L
+      // x = s - g/L;  c = sc - gc/L
       double invL = 1.0 / L;
-      for (size_t i = 0; i < n; i++) v[i] = s[i] - g[i] * invL;
+      for (size_t i = 0; i < n; i++) x[i] = s[i] - g[i] * invL;
       c = sc - gc/L;
 
-      // Proximal operator
+      // Proximal operator, in place (it reads each x[j] before writing it)
       update_ind_flat(lambda1/L, lambda2/L);
-      altra_inplace(x.data(), v.data(), n, ind_flat.data(), ind_flat_nodes);
+      altra_inplace(x.data(), x.data(), n, ind_flat.data(), ind_flat_nodes);
 
-      // v = x - s (reuse v as difference for r_sum/l_sum)
-      for (size_t i = 0; i < n; i++) v[i] = x[i] - s[i];
+      // (x - s)^T (x - s) and (x - s)^T g in one pass: sequential double
+      // sums of a[i] * b[i], the same arithmetic as a plain dot product
+      double xs_sq = 0, xs_g = 0;
+      for (size_t i = 0; i < n; i++) {
+        const double d = x[i] - s[i];
+        xs_sq += d * d;
+        xs_g += d * g[i];
+      }
 
       // Ax = A * x
       matvec(x.data(), Ax.data());
@@ -446,11 +448,11 @@ arma::rowvec& SGLassoLogisticRFP64::Train(const arma::mat& A,
         fun_x = acc;
       }
 
-      // r_sum = (v^T * v + (c - sc)^2) / 2
-      r_sum = (dotf(v.data(), v.data(), n) + std::pow(c - sc, 2)) / 2.0;
+      // r_sum = ((x - s)^T (x - s) + (c - sc)^2) / 2
+      r_sum = (xs_sq + std::pow(c - sc, 2)) / 2.0;
 
-      // l_sum = fun_x - fun_s - v^T * g - (c - sc) * gc
-      l_sum = fun_x - fun_s - dotf(v.data(), g.data(), n) - (c - sc) * gc;
+      // l_sum = fun_x - fun_s - (x - s)^T g - (c - sc) * gc
+      l_sum = fun_x - fun_s - xs_g - (c - sc) * gc;
 
       if (r_sum <= std::pow(0.1, 20))
       {
@@ -470,8 +472,8 @@ arma::rowvec& SGLassoLogisticRFP64::Train(const arma::mat& A,
 
     ValueL[iterStep] = L;
 
-    // xxp = x - xp;  ccp = c - cp
-    for (size_t i = 0; i < n; i++) xxp[i] = x[i] - xp[i];
+    // xxp = x - xp (xxp holds xp here);  ccp = c - cp
+    for (size_t i = 0; i < n; i++) xxp[i] = x[i] - xxp[i];
     ccp = c - cp;
 
     funVal[iterStep] = fun_x;
@@ -506,26 +508,20 @@ arma::rowvec& SGLassoLogisticRFP64::Train(const arma::mat& A,
 	if ((iterStep+1) % opts_rStartNum == 0)
 	{
 	  alphap = 0;   alpha = 1;
-	  std::memcpy(xp.data(), x.data(), n * sizeof(double));
 	  std::memcpy(Axp.data(), Ax.data(), m * sizeof(double));
 	  std::memset(xxp.data(), 0, n * sizeof(double));
 	  L = L/2;
 	}
   }
 
-  // Write results back to Armadillo members
+  // x already lives in parameters
   std::cout << "Intercept: " << c << std::endl;
   this->intercept_value = c;
-
-  parameters.set_size(n);
-  std::memcpy(parameters.memptr(), x.data(), n * sizeof(double));
 
   this->nz_gene_count = countNonZeroGenes(parameters, weights);
 
   // Return value (kept for API compat; callers use Parameters() instead)
-  static thread_local arma::rowvec x_row_ret;
-  x_row_ret = arma::rowvec(x.data(), n);
-  return x_row_ret;
+  return parameters;
 }
 
 
@@ -769,7 +765,8 @@ void SGLassoLogisticRFP64::altra_inplace(double* x, const double* v, int n,
         i=1;
     }
     else{
-        memcpy(x, v, sizeof(double) * n);
+        if (x != v)
+            memcpy(x, v, sizeof(double) * n);
         i=0;
     }
 

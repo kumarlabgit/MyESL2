@@ -24,7 +24,7 @@ class SGLassoLeastRFP32
 
   SGLassoLeastRFP32() : lambda(), intercept(true) { }
 
-  arma::frowvec& Train(const arma::fmat& features,
+  arma::fvec& Train(const arma::fmat& features,
                const arma::frowvec& responses,
                const arma::mat& weights,
                std::map<std::string, std::string> slep_opts,

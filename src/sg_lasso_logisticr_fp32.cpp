@@ -6,6 +6,7 @@
 #include <sstream>
 #include <iomanip>
 #include <cstring>
+#include <span>
 
 
 SGLassoLogisticRFP32::SGLassoLogisticRFP32(const arma::fmat& features,
@@ -105,7 +106,7 @@ void SGLassoLogisticRFP32::writeSparseMappedWeightsToStream(std::ofstream& Mappe
 }
 
 
-arma::frowvec& SGLassoLogisticRFP32::Train(const arma::fmat& A,
+arma::fvec& SGLassoLogisticRFP32::Train(const arma::fmat& A,
                                const arma::frowvec& responses,
                                const arma::mat& weights,
                                std::map<std::string, std::string> slep_opts,
@@ -246,13 +247,6 @@ arma::frowvec& SGLassoLogisticRFP32::Train(const arma::fmat& A,
                 b_in, 1, 0.0f, out, 1);
   };
 
-  // Helper: float dot product (matches Armadillo's float accumulation)
-  auto dotf = [](const float* a, const float* b, size_t len) -> float {
-    float sum = 0;
-    for (size_t i = 0; i < len; i++) sum += a[i] * b[i];
-    return sum;
-  };
-
   // Convert responses to flat array
   std::vector<float> y(m);
   for (size_t i = 0; i < m; i++) y[i] = responses(i);
@@ -343,8 +337,9 @@ arma::frowvec& SGLassoLogisticRFP32::Train(const arma::fmat& A,
 	 lambda2 = lambda2 * lambda2_max;
   }
 
-  // Initial state
-  std::vector<float> x(n, 0.0f);
+  // Initial state. x lives in parameters, so the result needs no final copy.
+  parameters.zeros(n);
+  const std::span<float> x(parameters.memptr(), n);
   double c = std::log(m1/m2);
   std::vector<float> Ax(m, 0.0f);  // A * x = 0 initially
 
@@ -355,7 +350,8 @@ arma::frowvec& SGLassoLogisticRFP32::Train(const arma::fmat& A,
   std::vector<float> weighty(m);
   for (size_t i = 0; i < m; i++) weighty[i] = sw[i] * y[i];
 
-  std::vector<float> xp(n, 0.0f);
+  // xxp holds x - xp, except between the save and the difference update
+  // below, where it holds the previous x (xp).
   std::vector<float> Axp(m, 0.0f);
   std::vector<float> xxp(n, 0.0f);
   double cp = c, ccp = 0;
@@ -363,7 +359,7 @@ arma::frowvec& SGLassoLogisticRFP32::Train(const arma::fmat& A,
 
   // Working vectors
   double beta, sc, gc, fun_s, fun_x, l_sum, r_sum, tree_norm;
-  std::vector<float> s(n), v(n), As(m), g(n), aa(m), bb(m), prob(m);
+  std::vector<float> s(n), As(m), g(n), aa(m), bb(m), prob(m);
   std::vector<double> ValueL(opts_maxIter);
   std::vector<double> funVal(opts_maxIter);
 
@@ -371,7 +367,7 @@ arma::frowvec& SGLassoLogisticRFP32::Train(const arma::fmat& A,
     static std::once_flag rss_flag;
     std::call_once(rss_flag, [&](){
         std::cout << "  [solver] m=" << m << " n=" << n
-                  << " vectors: 6×n×4=" << (6*n*4/1048576) << "MB, 10×m×4=" << (10*m*4/1048576) << "MB\n";
+                  << " vectors: 4×n×4=" << (4*n*4/1048576) << "MB, 10×m×4=" << (10*m*4/1048576) << "MB\n";
         pipeline_utils::log_rss("solver: all vectors allocated (first thread)");
     });
   }
@@ -417,25 +413,31 @@ arma::frowvec& SGLassoLogisticRFP32::Train(const arma::fmat& A,
     // g = A^T * b
     matvec_t(b_vec.data(), g.data());
 
-    // Save
-    std::memcpy(xp.data(), x.data(), n * sizeof(float));
+    // Save. The extrapolation above has consumed xxp, so it can hold xp.
+    std::memcpy(xxp.data(), x.data(), n * sizeof(float));
     std::memcpy(Axp.data(), Ax.data(), m * sizeof(float));
     cp = c;
 
     // Line search
     while (true)
     {
-      // v = s - g/L;  c = sc - gc/L
+      // x = s - g/L;  c = sc - gc/L
       float invL = (float)(1.0 / L);
-      for (size_t i = 0; i < n; i++) v[i] = s[i] - g[i] * invL;
+      for (size_t i = 0; i < n; i++) x[i] = s[i] - g[i] * invL;
       c = sc - gc/L;
 
-      // Proximal operator
+      // Proximal operator, in place (it reads each x[j] before writing it)
       update_ind_flat(lambda1/L, lambda2/L);
-      altra_inplace(x.data(), v.data(), n, ind_flat.data(), ind_flat_nodes);
+      altra_inplace(x.data(), x.data(), n, ind_flat.data(), ind_flat_nodes);
 
-      // v = x - s (reuse v as difference for r_sum/l_sum)
-      for (size_t i = 0; i < n; i++) v[i] = x[i] - s[i];
+      // (x - s)^T (x - s) and (x - s)^T g in one pass: sequential float
+      // sums of a[i] * b[i], the same arithmetic as a plain float dot product
+      float xs_sq = 0, xs_g = 0;
+      for (size_t i = 0; i < n; i++) {
+        const float d = x[i] - s[i];
+        xs_sq += d * d;
+        xs_g += d * g[i];
+      }
 
       // Ax = A * x
       matvec(x.data(), Ax.data());
@@ -456,11 +458,11 @@ arma::frowvec& SGLassoLogisticRFP32::Train(const arma::fmat& A,
         fun_x = (double)acc;
       }
 
-      // r_sum = (v^T * v + (c - sc)^2) / 2
-      r_sum = ((double)dotf(v.data(), v.data(), n) + std::pow(c - sc, 2)) / 2.0;
+      // r_sum = ((x - s)^T (x - s) + (c - sc)^2) / 2
+      r_sum = ((double)xs_sq + std::pow(c - sc, 2)) / 2.0;
 
-      // l_sum = fun_x - fun_s - v^T * g - (c - sc) * gc
-      l_sum = fun_x - fun_s - (double)dotf(v.data(), g.data(), n) - (c - sc) * gc;
+      // l_sum = fun_x - fun_s - (x - s)^T g - (c - sc) * gc
+      l_sum = fun_x - fun_s - (double)xs_g - (c - sc) * gc;
 
       if (r_sum <= std::pow(0.1, 20))
       {
@@ -480,8 +482,8 @@ arma::frowvec& SGLassoLogisticRFP32::Train(const arma::fmat& A,
 
     ValueL[iterStep] = L;
 
-    // xxp = x - xp;  ccp = c - cp
-    for (size_t i = 0; i < n; i++) xxp[i] = x[i] - xp[i];
+    // xxp = x - xp (xxp holds xp here);  ccp = c - cp
+    for (size_t i = 0; i < n; i++) xxp[i] = x[i] - xxp[i];
     ccp = c - cp;
 
     funVal[iterStep] = fun_x;
@@ -516,26 +518,20 @@ arma::frowvec& SGLassoLogisticRFP32::Train(const arma::fmat& A,
 	if ((iterStep+1) % opts_rStartNum == 0)
 	{
 	  alphap = 0;   alpha = 1;
-	  std::memcpy(xp.data(), x.data(), n * sizeof(float));
 	  std::memcpy(Axp.data(), Ax.data(), m * sizeof(float));
 	  std::memset(xxp.data(), 0, n * sizeof(float));
 	  L = L/2;
 	}
   }
 
-  // Write results back to Armadillo members
+  // x already lives in parameters
   std::cout << "Intercept: " << c << std::endl;
   this->intercept_value = c;
-
-  parameters.set_size(n);
-  std::memcpy(parameters.memptr(), x.data(), n * sizeof(float));
 
   this->nz_gene_count = countNonZeroGenes(parameters, weights);
 
   // Return value (kept for API compat; callers use Parameters() instead)
-  static thread_local arma::frowvec x_row_ret;
-  x_row_ret = arma::frowvec(x.data(), n);
-  return x_row_ret;
+  return parameters;
 }
 
 
@@ -730,7 +726,8 @@ void SGLassoLogisticRFP32::altra_inplace(float* x, const float* v, int n,
         i=1;
     }
     else{
-        memcpy(x, v, sizeof(float) * n);
+        if (x != v)
+            memcpy(x, v, sizeof(float) * n);
         i=0;
     }
 

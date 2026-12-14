@@ -5,6 +5,7 @@
 #include <sstream>
 #include <iomanip>
 #include <cstring>
+#include <span>
 
 SGLassoLeastRFP32::SGLassoLeastRFP32(const arma::fmat& features,
                                    const arma::frowvec& responses,
@@ -87,7 +88,7 @@ void SGLassoLeastRFP32::writeSparseMappedWeightsToStream(std::ofstream& MappedWe
 }
 
 
-arma::frowvec& SGLassoLeastRFP32::Train(const arma::fmat& features,
+arma::fvec& SGLassoLeastRFP32::Train(const arma::fmat& features,
                                const arma::frowvec& responses,
                                const arma::mat& weights,
                                std::map<std::string, std::string> slep_opts,
@@ -243,14 +244,16 @@ arma::frowvec& SGLassoLeastRFP32::Train(const arma::fmat& features,
 	 lambda2 = lambda2 * lambda2_max;
   }
 
-  // Initial state
-  std::vector<float> x(n, 0.0f);
+  // Initial state. x lives in parameters, so the result needs no final copy.
+  parameters.zeros(n);
+  const std::span<float> x(parameters.memptr(), n);
   std::vector<float> Ax(m, 0.0f);  // A * x = 0 initially
 
   int bFlag = 0;
   double L = 1.0;
 
-  std::vector<float> xp(n, 0.0f);
+  // xxp holds x - xp, except between the save and the difference update
+  // below, where it holds the previous x (xp).
   std::vector<float> Axp(m, 0.0f);
   std::vector<float> xxp(n, 0.0f);
 
@@ -258,7 +261,7 @@ arma::frowvec& SGLassoLeastRFP32::Train(const arma::fmat& features,
 
   // Working vectors
   double beta, fun_x, l_sum, r_sum, tree_norm;
-  std::vector<float> s(n), v(n), As(m), ATAs(n), g(n), Av(m);
+  std::vector<float> s(n), As(m), g(n), Av(m);
   std::vector<double> ValueL(opts_maxIter);
   std::vector<double> funVal(opts_maxIter);
 
@@ -270,29 +273,32 @@ arma::frowvec& SGLassoLeastRFP32::Train(const arma::fmat& features,
     // As = Ax + (Ax - Axp) * beta
     for (size_t i = 0; i < m; i++) As[i] = Ax[i] + (Ax[i] - Axp[i]) * (float)beta;
 
-    // ATAs = A^T * As
-    matvec_t(As.data(), ATAs.data());
+    // g = A^T * As - ATy (A^T * As is formed in g, then ATy subtracted in place)
+    matvec_t(As.data(), g.data());
+    for (size_t j = 0; j < n; j++) g[j] = g[j] - ATy[j];
 
-    // g = ATAs - ATy
-    for (size_t j = 0; j < n; j++) g[j] = ATAs[j] - ATy[j];
-
-    // Save
-    std::memcpy(xp.data(), x.data(), n * sizeof(float));
+    // Save. The extrapolation above has consumed xxp, so it can hold xp.
+    std::memcpy(xxp.data(), x.data(), n * sizeof(float));
     std::memcpy(Axp.data(), Ax.data(), m * sizeof(float));
 
     // Line search
     while (true)
     {
-      // v = s - g/L
+      // x = s - g/L
       float invL = (float)(1.0 / L);
-      for (size_t i = 0; i < n; i++) v[i] = s[i] - g[i] * invL;
+      for (size_t i = 0; i < n; i++) x[i] = s[i] - g[i] * invL;
 
-      // Proximal operator
+      // Proximal operator, in place (it reads each x[j] before writing it)
       update_ind_flat(lambda1/L, lambda2/L);
-      altra_inplace(x.data(), v.data(), n, ind_flat.data(), ind_flat_nodes);
+      altra_inplace(x.data(), x.data(), n, ind_flat.data(), ind_flat_nodes);
 
-      // v = x - s (reuse v as difference)
-      for (size_t i = 0; i < n; i++) v[i] = x[i] - s[i];
+      // (x - s)^T (x - s) without storing x - s: the same sequential float
+      // sum of a[i] * b[i] that dotf computes
+      float xs_sq = 0;
+      for (size_t i = 0; i < n; i++) {
+        const float d = x[i] - s[i];
+        xs_sq += d * d;
+      }
 
       // Ax = A * x
       matvec(x.data(), Ax.data());
@@ -300,8 +306,8 @@ arma::frowvec& SGLassoLeastRFP32::Train(const arma::fmat& features,
       // Av = Ax - As
       for (size_t i = 0; i < m; i++) Av[i] = Ax[i] - As[i];
 
-      // r_sum = v^T * v;  l_sum = Av^T * Av
-      r_sum = (double)dotf(v.data(), v.data(), n);
+      // r_sum = (x - s)^T (x - s);  l_sum = Av^T * Av
+      r_sum = (double)xs_sq;
       l_sum = (double)dotf(Av.data(), Av.data(), m);
 
       if (r_sum <= std::pow(0.1, 20))
@@ -320,8 +326,8 @@ arma::frowvec& SGLassoLeastRFP32::Train(const arma::fmat& features,
 
     alphap = alpha;   alpha = (1 + std::pow(4 * alpha * alpha + 1.0, 0.5))/2.0;
 
-    // xxp = x - xp;  Axy = Ax - y
-    for (size_t i = 0; i < n; i++) xxp[i] = x[i] - xp[i];
+    // xxp = x - xp (xxp holds xp here);  Axy = Ax - y
+    for (size_t i = 0; i < n; i++) xxp[i] = x[i] - xxp[i];
 
     // Axy for funVal: reuse Av as Ax - y
     for (size_t i = 0; i < m; i++) Av[i] = Ax[i] - y[i];
@@ -357,25 +363,19 @@ arma::frowvec& SGLassoLeastRFP32::Train(const arma::fmat& features,
 	if ((iterStep+1) % opts_rStartNum == 0)
 	{
 	  alphap = 0;   alpha = 1;
-	  std::memcpy(xp.data(), x.data(), n * sizeof(float));
 	  std::memcpy(Axp.data(), Ax.data(), m * sizeof(float));
 	  std::memset(xxp.data(), 0, n * sizeof(float));
 	  L = L/2;
 	}
   }
 
-  // Write results back to Armadillo members
+  // x already lives in parameters
   this->intercept_value = 0;
-
-  parameters.set_size(n);
-  std::memcpy(parameters.memptr(), x.data(), n * sizeof(float));
 
   this->nz_gene_count = countNonZeroGenes(parameters, weights);
 
   // Return value (kept for API compat; callers use Parameters() instead)
-  static thread_local arma::frowvec x_row_ret;
-  x_row_ret = arma::frowvec(x.data(), n);
-  return x_row_ret;
+  return parameters;
 }
 
 
@@ -565,7 +565,8 @@ void SGLassoLeastRFP32::altra_inplace(float* x, const float* v, int n,
         i=1;
     }
     else{
-        memcpy(x, v, sizeof(float) * n);
+        if (x != v)
+            memcpy(x, v, sizeof(float) * n);
         i=0;
     }
 
