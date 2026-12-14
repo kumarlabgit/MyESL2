@@ -26,7 +26,7 @@ class OLSGLassoLogisticRvFP64
 
   OLSGLassoLogisticRvFP64() : lambda(), intercept(true) { }
 
-  arma::rowvec& Train(const arma::mat& features,
+  arma::vec& Train(const arma::mat& features,
                const arma::rowvec& responses,
                const arma::mat& weights,
                const arma::rowvec& field,

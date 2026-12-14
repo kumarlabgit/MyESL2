@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <cstring>
 #include <chrono>
+#include <span>
 
 
 OLSGLassoLogisticRvFP64::OLSGLassoLogisticRvFP64(const arma::mat& features,
@@ -91,7 +92,7 @@ void OLSGLassoLogisticRvFP64::writeSparseMappedWeightsToStream(std::ofstream& Ma
 }
 
 
-arma::rowvec& OLSGLassoLogisticRvFP64::Train(const arma::mat& A,
+arma::vec& OLSGLassoLogisticRvFP64::Train(const arma::mat& A,
                                const arma::rowvec& responses,
                                const arma::mat& weights,
                                const arma::rowvec& field,
@@ -247,15 +248,9 @@ arma::rowvec& OLSGLassoLogisticRvFP64::Train(const arma::mat& A,
     cblas_dgemv(MYESL_CBLAS_COL_MAJOR, MYESL_CBLAS_TRANS,
                 M_int, N_int, 1.0, A_ptr, M_int,
                 b_in, 1, 0.0, g_physical.data(), 1);
-    for (size_t j = 0; j < F; ++j)
+    if (out_exp)
+      for (size_t j = 0; j < F; ++j)
         out_exp[j] = g_physical[field_idx[j]];
-  };
-
-  // Helper: double dot product
-  auto dotf = [](const double* a, const double* b, size_t len) -> double {
-    double sum = 0;
-    for (size_t i = 0; i < len; i++) sum += a[i] * b[i];
-    return sum;
   };
 
   // Convert responses to flat array
@@ -344,8 +339,9 @@ arma::rowvec& OLSGLassoLogisticRvFP64::Train(const arma::mat& A,
 	 lambda2 = lambda2 * lambda2_max;
   }
 
-  // Initial state — F-sized coefficient vectors
-  std::vector<double> x(F, 0.0);
+  // Initial state — x is solved in place in parameters
+  parameters.zeros(F);
+  std::span<double> x(parameters.memptr(), F);
   double c = std::log(m1/m2);
   std::vector<double> Ax(m, 0.0);
 
@@ -355,14 +351,15 @@ arma::rowvec& OLSGLassoLogisticRvFP64::Train(const arma::mat& A,
   std::vector<double> weighty(m);
   for (size_t i = 0; i < m; i++) weighty[i] = sw[i] * y[i];
 
-  std::vector<double> xp(F, 0.0);
+  // xxp holds x - x_prev for extrapolation; during the line search it holds x_prev.
   std::vector<double> Axp(m, 0.0);
   std::vector<double> xxp(F, 0.0);
   double cp = c, ccp = 0;
   double alphap = 0, alpha = 1;
 
+  // The gradient stays in g_physical; entry i reads g_physical[field_idx[i]].
   double beta, sc, gc, fun_s, fun_x, l_sum, r_sum, tree_norm;
-  std::vector<double> s(F), v(F), As(m), g(F), aa(m), bb(m), prob(m);
+  std::vector<double> s(F), As(m), aa(m), bb(m), prob(m);
   std::vector<double> ValueL(opts_maxIter);
   std::vector<double> funVal(opts_maxIter);
 
@@ -398,22 +395,29 @@ arma::rowvec& OLSGLassoLogisticRvFP64::Train(const arma::mat& A,
       gc = acc;
     }
 
-    matvec_t(b_vec.data(), g.data());
+    matvec_t(b_vec.data(), nullptr);
 
-    std::memcpy(xp.data(), x.data(), F * sizeof(double));
+    std::memcpy(xxp.data(), x.data(), F * sizeof(double));
     std::memcpy(Axp.data(), Ax.data(), m * sizeof(double));
     cp = c;
 
     while (true)
     {
       double invL = 1.0 / L;
-      for (size_t i = 0; i < F; i++) v[i] = s[i] - g[i] * invL;
+      for (size_t i = 0; i < F; i++) x[i] = s[i] - g_physical[field_idx[i]] * invL;
       c = sc - gc/L;
 
+      // In place: altra_inplace reads v[j] before writing x[j].
       update_ind_flat(lambda1/L, lambda2/L);
-      altra_inplace(x.data(), v.data(), F, ind_flat.data(), ind_flat_nodes);
+      altra_inplace(x.data(), x.data(), F, ind_flat.data(), ind_flat_nodes);
 
-      for (size_t i = 0; i < F; i++) v[i] = x[i] - s[i];
+      // ||x - s||^2 and <x - s, g> in one sequential pass.
+      double delta_squared = 0, delta_gradient = 0;
+      for (size_t i = 0; i < F; i++) {
+        const double delta = x[i] - s[i];
+        delta_squared += delta * delta;
+        delta_gradient += delta * g_physical[field_idx[i]];
+      }
 
       matvec(x.data(), Ax.data());
 
@@ -430,9 +434,9 @@ arma::rowvec& OLSGLassoLogisticRvFP64::Train(const arma::mat& A,
         fun_x = acc;
       }
 
-      r_sum = (dotf(v.data(), v.data(), F) + std::pow(c - sc, 2)) / 2.0;
+      r_sum = (delta_squared + std::pow(c - sc, 2)) / 2.0;
 
-      l_sum = fun_x - fun_s - dotf(v.data(), g.data(), F) - (c - sc) * gc;
+      l_sum = fun_x - fun_s - delta_gradient - (c - sc) * gc;
 
       if (r_sum <= std::pow(0.1, 20))
       {
@@ -452,7 +456,7 @@ arma::rowvec& OLSGLassoLogisticRvFP64::Train(const arma::mat& A,
 
     ValueL[iterStep] = L;
 
-    for (size_t i = 0; i < F; i++) xxp[i] = x[i] - xp[i];
+    for (size_t i = 0; i < F; i++) xxp[i] = x[i] - xxp[i];
     ccp = c - cp;
 
     funVal[iterStep] = fun_x;
@@ -487,7 +491,6 @@ arma::rowvec& OLSGLassoLogisticRvFP64::Train(const arma::mat& A,
 	if ((iterStep+1) % opts_rStartNum == 0)
 	{
 	  alphap = 0;   alpha = 1;
-	  std::memcpy(xp.data(), x.data(), F * sizeof(double));
 	  std::memcpy(Axp.data(), Ax.data(), m * sizeof(double));
 	  std::memset(xxp.data(), 0, F * sizeof(double));
 	  L = L/2;
@@ -504,14 +507,9 @@ arma::rowvec& OLSGLassoLogisticRvFP64::Train(const arma::mat& A,
   std::cout << std::defaultfloat << std::setprecision(6) << "Intercept: " << c << std::endl;
   this->intercept_value = c;
 
-  parameters.set_size(F);
-  std::memcpy(parameters.memptr(), x.data(), F * sizeof(double));
-
   this->nz_gene_count = countNonZeroGenes(parameters, weights);
 
-  static thread_local arma::rowvec x_row_ret;
-  x_row_ret = arma::rowvec(x.data(), F);
-  return x_row_ret;
+  return parameters;
 }
 
 
@@ -706,7 +704,8 @@ void OLSGLassoLogisticRvFP64::altra_inplace(double* x, const double* v, int n,
         i=1;
     }
     else{
-        memcpy(x, v, sizeof(double) * n);
+        if (x != v)
+            memcpy(x, v, sizeof(double) * n);
         i=0;
     }
 

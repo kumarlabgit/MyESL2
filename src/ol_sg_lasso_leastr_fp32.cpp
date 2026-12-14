@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <cstring>
 #include <chrono>
+#include <span>
 
 
 OLSGLassoLeastRvFP32::OLSGLassoLeastRvFP32(const arma::fmat& features,
@@ -91,7 +92,7 @@ void OLSGLassoLeastRvFP32::writeSparseMappedWeightsToStream(std::ofstream& Mappe
 }
 
 
-arma::frowvec& OLSGLassoLeastRvFP32::Train(const arma::fmat& A,
+arma::fvec& OLSGLassoLeastRvFP32::Train(const arma::fmat& A,
                                const arma::frowvec& responses,
                                const arma::mat& weights,
                                const arma::rowvec& field,
@@ -197,13 +198,11 @@ arma::frowvec& OLSGLassoLeastRvFP32::Train(const arma::fmat& A,
                 x_physical.data(), 1, 0.0f, out, 1);
   };
 
-  auto matvec_t = [&](const float* b_in, float* out_exp) {
-    // BLAS on physical matrix, then gather into expanded space
+  auto matvec_t = [&](const float* b_in) {
+    // BLAS on physical matrix; expanded entry j is g_physical[field_idx[j]]
     cblas_sgemv(MYESL_CBLAS_COL_MAJOR, MYESL_CBLAS_TRANS,
                 M_int, N_int, 1.0f, A_ptr, M_int,
                 b_in, 1, 0.0f, g_physical.data(), 1);
-    for (size_t j = 0; j < F; ++j)
-        out_exp[j] = g_physical[field_idx[j]];
   };
 
   // Helper: float dot product (matches Armadillo's float accumulation)
@@ -232,9 +231,9 @@ arma::frowvec& OLSGLassoLeastRvFP32::Train(const arma::fmat& A,
 	throw std::invalid_argument("\n Check opts_ind, expected 3 cols\n");
   }
 
-  // ATy = A^T * y (computed once, F-sized via gather)
-  std::vector<float> ATy(F);
-  matvec_t(y.data(), ATy.data());
+  // ATy = A^T * y (computed once, physical; expanded entry j is ATy_physical[field_idx[j]])
+  matvec_t(y.data());
+  const std::vector<float> ATy_physical = g_physical;
 
   // Lambda initialization
   double* lambda_ptr;
@@ -252,7 +251,7 @@ arma::frowvec& OLSGLassoLeastRvFP32::Train(const arma::fmat& A,
 	 std::vector<float> temp(F);
 	 float lambda1_max_f = 0;
 	 for (size_t j = 0; j < F; j++) {
-	   temp[j] = std::abs(ATy[j]);
+	   temp[j] = std::abs(ATy_physical[field_idx[j]]);
 	   if (temp[j] > lambda1_max_f) lambda1_max_f = temp[j];
 	 }
 
@@ -267,22 +266,24 @@ arma::frowvec& OLSGLassoLeastRvFP32::Train(const arma::fmat& A,
 	 lambda2 = lambda2 * lambda2_max;
   }
 
-  // Initial state — F-sized coefficient vectors
-  std::vector<float> x(F, 0.0f);
+  // Initial state — x is solved in place in parameters
+  parameters.zeros(F);
+  std::span<float> x(parameters.memptr(), F);
   std::vector<float> Ax(m, 0.0f);  // A * x = 0 initially
 
   int bFlag = 0;
   double L = 1.0;
 
-  std::vector<float> xp(F, 0.0f);
+  // xxp holds x - x_prev for extrapolation; during the line search it holds x_prev.
   std::vector<float> Axp(m, 0.0f);
   std::vector<float> xxp(F, 0.0f);
 
   double alphap = 0, alpha = 1;
 
-  // Working vectors — F-sized for coefficient space, m-sized for sample space
+  // Working vectors — F-sized for coefficient space, m-sized for sample space.
+  // The gradient stays in g_physical; entry i reads g_physical[field_idx[i]].
   double beta, fun_x, l_sum, r_sum, tree_norm;
-  std::vector<float> s(F), v(F), As(m), ATAs(F), g(F), Av(m);
+  std::vector<float> s(F), As(m), Av(m);
   std::vector<double> ValueL(opts_maxIter);
   std::vector<double> funVal(opts_maxIter);
 
@@ -295,29 +296,31 @@ arma::frowvec& OLSGLassoLeastRvFP32::Train(const arma::fmat& A,
     // As = Ax + (Ax - Axp) * beta
     for (size_t i = 0; i < m; i++) As[i] = Ax[i] + (Ax[i] - Axp[i]) * (float)beta;
 
-    // ATAs = A^T * As  (F-sized output via matvec_t)
-    matvec_t(As.data(), ATAs.data());
-
-    // g = ATAs - ATy
-    for (size_t j = 0; j < F; j++) g[j] = ATAs[j] - ATy[j];
+    // g = A^T * As - ATy, physical only (in g_physical)
+    matvec_t(As.data());
+    for (size_t k = 0; k < n; k++) g_physical[k] = g_physical[k] - ATy_physical[k];
 
     // Save
-    std::memcpy(xp.data(), x.data(), F * sizeof(float));
+    std::memcpy(xxp.data(), x.data(), F * sizeof(float));
     std::memcpy(Axp.data(), Ax.data(), m * sizeof(float));
 
     // Line search
     while (true)
     {
-      // v = s - g/L
+      // x = s - g/L
       float invL = (float)(1.0 / L);
-      for (size_t i = 0; i < F; i++) v[i] = s[i] - g[i] * invL;
+      for (size_t i = 0; i < F; i++) x[i] = s[i] - g_physical[field_idx[i]] * invL;
 
-      // Proximal operator — operates on F-sized vectors
+      // Proximal operator, in place: altra_inplace reads v[j] before writing x[j].
       update_ind_flat(lambda1/L, lambda2/L);
-      altra_inplace(x.data(), v.data(), F, ind_flat.data(), ind_flat_nodes);
+      altra_inplace(x.data(), x.data(), F, ind_flat.data(), ind_flat_nodes);
 
-      // v = x - s (reuse v as difference for r_sum)
-      for (size_t i = 0; i < F; i++) v[i] = x[i] - s[i];
+      // ||x - s||^2 in one sequential pass, accumulated in float, without a stored difference.
+      float delta_squared = 0;
+      for (size_t i = 0; i < F; i++) {
+        const float delta = x[i] - s[i];
+        delta_squared += delta * delta;
+      }
 
       // Ax = A * x  (F-sized input via matvec)
       matvec(x.data(), Ax.data());
@@ -325,8 +328,8 @@ arma::frowvec& OLSGLassoLeastRvFP32::Train(const arma::fmat& A,
       // Av = Ax - As
       for (size_t i = 0; i < m; i++) Av[i] = Ax[i] - As[i];
 
-      // r_sum = v^T * v;  l_sum = Av^T * Av
-      r_sum = (double)dotf(v.data(), v.data(), F);
+      // r_sum = ||x - s||^2;  l_sum = Av^T * Av
+      r_sum = (double)delta_squared;
       l_sum = (double)dotf(Av.data(), Av.data(), m);
 
       if (r_sum <= std::pow(0.1, 20))
@@ -345,8 +348,8 @@ arma::frowvec& OLSGLassoLeastRvFP32::Train(const arma::fmat& A,
 
     alphap = alpha;   alpha = (1 + std::pow(4 * alpha * alpha + 1.0, 0.5))/2.0;
 
-    // xxp = x - xp
-    for (size_t i = 0; i < F; i++) xxp[i] = x[i] - xp[i];
+    // xxp = x - x_prev
+    for (size_t i = 0; i < F; i++) xxp[i] = x[i] - xxp[i];
 
     // Axy for funVal: reuse Av as Ax - y
     for (size_t i = 0; i < m; i++) Av[i] = Ax[i] - y[i];
@@ -382,7 +385,6 @@ arma::frowvec& OLSGLassoLeastRvFP32::Train(const arma::fmat& A,
 	if ((iterStep+1) % opts_rStartNum == 0)
 	{
 	  alphap = 0;   alpha = 1;
-	  std::memcpy(xp.data(), x.data(), F * sizeof(float));
 	  std::memcpy(Axp.data(), Ax.data(), m * sizeof(float));
 	  std::memset(xxp.data(), 0, F * sizeof(float));
 	  L = L/2;
@@ -398,15 +400,9 @@ arma::frowvec& OLSGLassoLeastRvFP32::Train(const arma::fmat& A,
   // Write results back to Armadillo members
   this->intercept_value = 0;
 
-  parameters.set_size(F);
-  std::memcpy(parameters.memptr(), x.data(), F * sizeof(float));
-
   this->nz_gene_count = countNonZeroGenes(parameters, weights);
 
-  // Return value (kept for API compat; callers use Parameters() instead)
-  static thread_local arma::frowvec x_row_ret;
-  x_row_ret = arma::frowvec(x.data(), F);
-  return x_row_ret;
+  return parameters;
 }
 
 
@@ -601,7 +597,8 @@ void OLSGLassoLeastRvFP32::altra_inplace(float* x, const float* v, int n,
         i=1;
     }
     else{
-        memcpy(x, v, sizeof(float) * n);
+        if (x != v)
+            memcpy(x, v, sizeof(float) * n);
         i=0;
     }
 

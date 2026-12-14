@@ -7,6 +7,7 @@
 #include <iomanip>
 #include <cstring>
 #include <chrono>
+#include <span>
 
 
 OLSGLassoLogisticRvFP32::OLSGLassoLogisticRvFP32(const arma::fmat& features,
@@ -92,7 +93,7 @@ void OLSGLassoLogisticRvFP32::writeSparseMappedWeightsToStream(std::ofstream& Ma
 }
 
 
-arma::frowvec& OLSGLassoLogisticRvFP32::Train(const arma::fmat& A,
+arma::fvec& OLSGLassoLogisticRvFP32::Train(const arma::fmat& A,
                                const arma::frowvec& responses,
                                const arma::mat& weights,
                                const arma::rowvec& field,
@@ -250,15 +251,9 @@ arma::frowvec& OLSGLassoLogisticRvFP32::Train(const arma::fmat& A,
     cblas_sgemv(MYESL_CBLAS_COL_MAJOR, MYESL_CBLAS_TRANS,
                 M_int, N_int, 1.0f, A_ptr, M_int,
                 b_in, 1, 0.0f, g_physical.data(), 1);
-    for (size_t j = 0; j < F; ++j)
+    if (out_exp)
+      for (size_t j = 0; j < F; ++j)
         out_exp[j] = g_physical[field_idx[j]];
-  };
-
-  // Helper: float dot product (matches Armadillo's float accumulation)
-  auto dotf = [](const float* a, const float* b, size_t len) -> float {
-    float sum = 0;
-    for (size_t i = 0; i < len; i++) sum += a[i] * b[i];
-    return sum;
   };
 
   // Convert responses to flat array
@@ -351,8 +346,9 @@ arma::frowvec& OLSGLassoLogisticRvFP32::Train(const arma::fmat& A,
 	 lambda2 = lambda2 * lambda2_max;
   }
 
-  // Initial state — F-sized coefficient vectors
-  std::vector<float> x(F, 0.0f);
+  // Initial state — x is solved in place in parameters
+  parameters.zeros(F);
+  std::span<float> x(parameters.memptr(), F);
   double c = std::log(m1/m2);
   std::vector<float> Ax(m, 0.0f);  // A * x = 0 initially
 
@@ -363,15 +359,16 @@ arma::frowvec& OLSGLassoLogisticRvFP32::Train(const arma::fmat& A,
   std::vector<float> weighty(m);
   for (size_t i = 0; i < m; i++) weighty[i] = sw[i] * y[i];
 
-  std::vector<float> xp(F, 0.0f);
+  // xxp holds x - x_prev for extrapolation; during the line search it holds x_prev.
   std::vector<float> Axp(m, 0.0f);
   std::vector<float> xxp(F, 0.0f);
   double cp = c, ccp = 0;
   double alphap = 0, alpha = 1;
 
-  // Working vectors — F-sized for coefficient space, m-sized for sample space
+  // Working vectors — F-sized for coefficient space, m-sized for sample space.
+  // The gradient stays in g_physical; entry i reads g_physical[field_idx[i]].
   double beta, sc, gc, fun_s, fun_x, l_sum, r_sum, tree_norm;
-  std::vector<float> s(F), v(F), As(m), g(F), aa(m), bb(m), prob(m);
+  std::vector<float> s(F), As(m), aa(m), bb(m), prob(m);
   std::vector<double> ValueL(opts_maxIter);
   std::vector<double> funVal(opts_maxIter);
 
@@ -414,28 +411,33 @@ arma::frowvec& OLSGLassoLogisticRvFP32::Train(const arma::fmat& A,
       gc = (double)acc;
     }
 
-    // g = A^T * b  (F-sized output via matvec_t)
-    matvec_t(b_vec.data(), g.data());
+    // g = A^T * b  (physical only, in g_physical)
+    matvec_t(b_vec.data(), nullptr);
 
     // Save
-    std::memcpy(xp.data(), x.data(), F * sizeof(float));
+    std::memcpy(xxp.data(), x.data(), F * sizeof(float));
     std::memcpy(Axp.data(), Ax.data(), m * sizeof(float));
     cp = c;
 
     // Line search
     while (true)
     {
-      // v = s - g/L;  c = sc - gc/L
+      // x = s - g/L;  c = sc - gc/L
       float invL = (float)(1.0 / L);
-      for (size_t i = 0; i < F; i++) v[i] = s[i] - g[i] * invL;
+      for (size_t i = 0; i < F; i++) x[i] = s[i] - g_physical[field_idx[i]] * invL;
       c = sc - gc/L;
 
-      // Proximal operator — operates on F-sized vectors
+      // Proximal operator, in place: altra_inplace reads v[j] before writing x[j].
       update_ind_flat(lambda1/L, lambda2/L);
-      altra_inplace(x.data(), v.data(), F, ind_flat.data(), ind_flat_nodes);
+      altra_inplace(x.data(), x.data(), F, ind_flat.data(), ind_flat_nodes);
 
-      // v = x - s (reuse v as difference for r_sum/l_sum)
-      for (size_t i = 0; i < F; i++) v[i] = x[i] - s[i];
+      // ||x - s||^2 and <x - s, g> in one sequential pass, accumulated in float.
+      float delta_squared = 0, delta_gradient = 0;
+      for (size_t i = 0; i < F; i++) {
+        const float delta = x[i] - s[i];
+        delta_squared += delta * delta;
+        delta_gradient += delta * g_physical[field_idx[i]];
+      }
 
       // Ax = A * x  (F-sized input via matvec)
       matvec(x.data(), Ax.data());
@@ -456,11 +458,11 @@ arma::frowvec& OLSGLassoLogisticRvFP32::Train(const arma::fmat& A,
         fun_x = (double)acc;
       }
 
-      // r_sum = (v^T * v + (c - sc)^2) / 2
-      r_sum = ((double)dotf(v.data(), v.data(), F) + std::pow(c - sc, 2)) / 2.0;
+      // r_sum = (||x - s||^2 + (c - sc)^2) / 2
+      r_sum = ((double)delta_squared + std::pow(c - sc, 2)) / 2.0;
 
-      // l_sum = fun_x - fun_s - v^T * g - (c - sc) * gc
-      l_sum = fun_x - fun_s - (double)dotf(v.data(), g.data(), F) - (c - sc) * gc;
+      // l_sum = fun_x - fun_s - <x - s, g> - (c - sc) * gc
+      l_sum = fun_x - fun_s - (double)delta_gradient - (c - sc) * gc;
 
       if (r_sum <= std::pow(0.1, 20))
       {
@@ -480,8 +482,8 @@ arma::frowvec& OLSGLassoLogisticRvFP32::Train(const arma::fmat& A,
 
     ValueL[iterStep] = L;
 
-    // xxp = x - xp;  ccp = c - cp
-    for (size_t i = 0; i < F; i++) xxp[i] = x[i] - xp[i];
+    // xxp = x - x_prev;  ccp = c - cp
+    for (size_t i = 0; i < F; i++) xxp[i] = x[i] - xxp[i];
     ccp = c - cp;
 
     funVal[iterStep] = fun_x;
@@ -516,7 +518,6 @@ arma::frowvec& OLSGLassoLogisticRvFP32::Train(const arma::fmat& A,
 	if ((iterStep+1) % opts_rStartNum == 0)
 	{
 	  alphap = 0;   alpha = 1;
-	  std::memcpy(xp.data(), x.data(), F * sizeof(float));
 	  std::memcpy(Axp.data(), Ax.data(), m * sizeof(float));
 	  std::memset(xxp.data(), 0, F * sizeof(float));
 	  L = L/2;
@@ -533,15 +534,9 @@ arma::frowvec& OLSGLassoLogisticRvFP32::Train(const arma::fmat& A,
   std::cout << std::defaultfloat << std::setprecision(6) << "Intercept: " << c << std::endl;
   this->intercept_value = c;
 
-  parameters.set_size(F);
-  std::memcpy(parameters.memptr(), x.data(), F * sizeof(float));
-
   this->nz_gene_count = countNonZeroGenes(parameters, weights);
 
-  // Return value (kept for API compat; callers use Parameters() instead)
-  static thread_local arma::frowvec x_row_ret;
-  x_row_ret = arma::frowvec(x.data(), F);
-  return x_row_ret;
+  return parameters;
 }
 
 
@@ -736,7 +731,8 @@ void OLSGLassoLogisticRvFP32::altra_inplace(float* x, const float* v, int n,
         i=1;
     }
     else{
-        memcpy(x, v, sizeof(float) * n);
+        if (x != v)
+            memcpy(x, v, sizeof(float) * n);
         i=0;
     }
 

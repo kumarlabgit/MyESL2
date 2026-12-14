@@ -26,7 +26,7 @@ class OLSGLassoLeastRvFP32
 
   OLSGLassoLeastRvFP32() : lambda(), intercept(true) { }
 
-  arma::frowvec& Train(const arma::fmat& features,
+  arma::fvec& Train(const arma::fmat& features,
                const arma::frowvec& responses,
                const arma::mat& weights,
                const arma::rowvec& field,
