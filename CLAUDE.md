@@ -167,7 +167,7 @@ PSC's group-penalty system (`std`/`sqrt`/`linear`/`median`) is shared with these
 The `ol_sg_lasso_logisticr` / `ol_sg_lasso_leastr` solvers return an F-length parameter vector where F = expanded-field length (one entry per (feature, group) pair). The original feature count n ≤ F whenever any feature appears in more than one group.
 
 - **PSC** (`pipeline_psc.cpp:1799-1855`): keeps the un-aggregated `params` vector for gene_gss / selected_sites computation (so reporting matches train's `sum_j |beta_j|`), and separately sums the expanded copies into an original-feature `result.beta` for predictions and dump-weights. Sum (not max) preserves the model's prediction since each expanded copy multiplies the same input column: `(sum_j beta_j) * x[i]`.
-- **Train/drphylo/aim/adaptive** (`pipeline_train.cpp:738-745`): write `weights.txt` (one row per expanded copy via `expanded.map`) plus `weights_grouped.txt` (same rows with a Group column). No in-place aggregation — duplicate-label rows are emitted and downstream consumers sum at read time.
+- **Train/drphylo/aim/adaptive** (`pipeline_train.cpp:738-745`): write `weights.txt` (one row per expanded copy via `expanded.map`) plus `weights_grouped.txt` (same rows with a Group column). No in-place aggregation — duplicate-label rows are emitted and downstream consumers sum at read time. `expanded.map` and its labels are built once, before the grid loop; workers only read them (building the file per model raced).
 - **Evaluate** (`pipeline_evaluate.cpp`): FASTA branch prefers `weights_grouped.txt` and accumulates via `+=` at scoring time (line 577-578). Numeric branch uses `raw_weights[label] += w` to accumulate (line 119).
 
 Per-gene significance reporting (`gene_gss`) is `sum_j |beta_j|` over expanded copies in both PSC and train — same value in both paths.
@@ -186,10 +186,10 @@ The solvers read the feature matrix only through `fm::FeatureMatrix::multiply` (
   - Numeric is always dense.
 - **`--matrix-storage auto|dense|packed`.** `auto` (the default) stores dense when the run fits `--max-mem`, else packed. The decision comes from `include/memory_model.hpp`, which encode and adaptive sparsification share. Its estimate is the larger of two peaks:
   - the encode peak: the matrix being built, numeric/VCF columns until assembly, the class-balanced copy and the fp64 conversion;
-  - the train peak: the matrix, the label map, per-thread solver vectors by method (`coef_vectors`), the packed decode tile and a CV fold's matrix.
+  - the train peak: the matrix, the label map (sized from the mean label length), the overlap field and `ol_sg_lasso`'s expanded labels, per-thread solver vectors by method (`coef_vectors`), the packed decode tile and a CV fold's matrix.
 
   When you change solver working vectors or encode buffers, update the model and its calibration comment.
-- **Resume:** `identity.matrix_storage` records the request and is checked before encode. `encoded.matrix_storage` records what `auto` resolved to; it belongs to the `encoded.*` key class, which is checked only after encode. Manifests without the keys count as dense.
+- **Resume:** `identity.matrix_storage` records the request and is checked before encode. `encoded.matrix_storage` records what `auto` resolved to; it belongs to the `encoded.*` key class, which is checked only after encode. `auto` and the storage it resolved to count as the same request (`run_manifest::same_storage_request`). Manifests without the keys count as `auto` resolved to dense.
 - **Verifying a change:**
   - Dense output must stay byte-identical.
   - Packed `--write-features` must equal dense.

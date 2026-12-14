@@ -138,17 +138,13 @@ static fs::path generate_expanded_map(const fs::path& output_dir, const arma::ma
     return exp_path;
 }
 
-// Write weights_grouped.txt: label\tweight\tgroup for each non-zero expanded parameter.
-// Uses getParameters() from the solver and the augmented expanded.map (Position\tLabel\tGroup).
-static void write_grouped_weights(const regression::RegressionAnalysis& regr,
-                                  const fs::path& expanded_map_path,
-                                  const fs::path& output_path)
-{
-    arma::vec params = regr.getParameters();
-    double intercept = regr.getInterceptValue();
+// Label and group of each expanded position, from expanded.map.
+using ExpandedLabels = std::vector<std::pair<std::string, int>>;
 
-    // Read augmented expanded.map (Position\tLabel\tGroup)
-    std::vector<std::pair<std::string, int>> label_group; // label, group per expanded position
+// Read the augmented expanded.map (Position\tLabel\tGroup).
+static ExpandedLabels read_expanded_map(const fs::path& expanded_map_path)
+{
+    ExpandedLabels label_group;
     {
         std::ifstream mf(expanded_map_path);
         std::string line;
@@ -165,6 +161,16 @@ static void write_grouped_weights(const regression::RegressionAnalysis& regr,
             label_group.push_back({label, group});
         }
     }
+    return label_group;
+}
+
+// Write weights_grouped.txt: label\tweight\tgroup for each non-zero expanded parameter.
+static void write_grouped_weights(const regression::RegressionAnalysis& regr,
+                                  const ExpandedLabels& label_group,
+                                  const fs::path& output_path)
+{
+    arma::vec params = regr.getParameters();
+    double intercept = regr.getInterceptValue();
 
     pipeline_utils::AtomicOut wf(output_path);
     wf << std::setprecision(17) << std::scientific;
@@ -877,6 +883,23 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
         }
     }
     const regression::Field* field = field_storage ? &*field_storage : nullptr;
+
+    // ol_sg_lasso writes its weights against expanded.map, one row per field
+    // entry. Built once here, before any grid worker reads it: built per model
+    // it raced, a worker reading the file while another wrote it. Its labels
+    // are loaded once too, for every model's weights_grouped.txt. A failure is
+    // reported by each model, as when every model built the map itself.
+    const bool expanded = (method == "ol_sg_lasso_logisticr" || method == "ol_sg_lasso_leastr");
+    ExpandedLabels expanded_labels;
+    std::string    expanded_error;
+    if (expanded) {
+        try { expanded_labels = read_expanded_map(generate_expanded_map(output_dir, alg_table)); }
+        catch (const std::exception& e) { expanded_error = e.what(); }
+    }
+    auto expanded_map = [&]() -> fs::path {
+        if (!expanded_error.empty()) throw std::runtime_error(expanded_error);
+        return output_dir / "expanded.map";
+    };
     pipeline_utils::log_rss("train: before lambda loop");
 
     // ── Model generation log ────────────────────────────────────────────────────
@@ -1091,13 +1114,13 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
                 {
                     pipeline_utils::AtomicOut wo(lam_dir / "weights.txt");
                     fs::path map_path = (method == "ol_sg_lasso_logisticr" || method == "ol_sg_lasso_leastr")
-                        ? generate_expanded_map(output_dir, alg_table)
+                        ? expanded_map()
                         : (output_dir / "combined.map");
                     std::ifstream mi(map_path);
                     regr->writeSparseMappedWeightsToStream(wo.stream(), mi);
                 }
                 if (method == "ol_sg_lasso_logisticr" || method == "ol_sg_lasso_leastr")
-                    write_grouped_weights(*regr, output_dir / "expanded.map", lam_dir / "weights_grouped.txt");
+                    write_grouped_weights(*regr, expanded_labels, lam_dir / "weights_grouped.txt");
                 out << "  [" << idx << "] lambda=[" << lam[0] << ","
                     << lam[1] << "] -> " << (lam_dir / "weights.txt").string() << "\n";
                 int gene_count = (method == "ol_sg_lasso_logisticr" || method == "ol_sg_lasso_leastr")
@@ -1139,13 +1162,13 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
                     {
                         pipeline_utils::AtomicOut wo(fw);
                         fs::path map_path = (method == "ol_sg_lasso_logisticr" || method == "ol_sg_lasso_leastr")
-                            ? generate_expanded_map(output_dir, alg_table)
+                            ? expanded_map()
                             : (output_dir / "combined.map");
                         std::ifstream mi(map_path);
                         regr->writeSparseMappedWeightsToStream(wo.stream(), mi);
                     }
                     if (method == "ol_sg_lasso_logisticr" || method == "ol_sg_lasso_leastr")
-                        write_grouped_weights(*regr, output_dir / "expanded.map",
+                        write_grouped_weights(*regr, expanded_labels,
                             lam_dir / ("weights_fold_" + std::to_string(k) + "_grouped.txt"));
 
                     // Parse fold weights
@@ -1338,13 +1361,13 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
                     {
                         pipeline_utils::AtomicOut wo(wpath);
                         fs::path map_path = (method == "ol_sg_lasso_logisticr" || method == "ol_sg_lasso_leastr")
-                            ? generate_expanded_map(output_dir, alg_table)
+                            ? expanded_map()
                             : (output_dir / "combined.map");
                         std::ifstream mi(map_path);
                         regr->writeSparseMappedWeightsToStream(wo.stream(), mi);
                     }
                     if (method == "ol_sg_lasso_logisticr" || method == "ol_sg_lasso_leastr")
-                        write_grouped_weights(*regr, output_dir / "expanded.map", lam_dir / "weights_grouped.txt");
+                        write_grouped_weights(*regr, expanded_labels, lam_dir / "weights_grouped.txt");
                     out << "  [" << idx << "] lambda=[" << lam[0] << ","
                         << lam[1] << "] -> " << wpath.string() << "\n";
                     int gene_count = (method == "ol_sg_lasso_logisticr" || method == "ol_sg_lasso_leastr")

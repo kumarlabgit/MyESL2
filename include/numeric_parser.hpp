@@ -45,6 +45,20 @@ void write_pnf(
     const std::string& het_mode = "");
 
 /**
+ * As write_pnf(), from column-major data (columns[j][s]: feature j, sample s).
+ * Rows are written one at a time, so no row-major copy of the data is held.
+ *
+ * @throws std::runtime_error on I/O failure or size mismatch
+ */
+void write_pnf_columns(
+    const std::filesystem::path& output,
+    const std::vector<std::string>& seq_ids,
+    const std::vector<std::string>& feature_labels,
+    const std::vector<std::vector<float>>& columns,
+    const std::string& source_path,
+    const std::string& het_mode = "");
+
+/**
  * @brief Read PNF metadata without loading float data.
  * @param pnf_path Path to .pnf file
  * @return PNFMetadata populated from the text header

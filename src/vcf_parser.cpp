@@ -214,8 +214,8 @@ void vcf_to_vnf(const fs::path& input,
 
     const size_t num_samples = sample_ids.size();
 
-    // Column-major accumulation: columns[j][sample]. Converted to the row-major
-    // payload at the end. Memory is (retained alleles x samples) floats.
+    // Column-major accumulation: columns[j][sample], written out row by row at
+    // the end. Memory is (retained alleles x samples) floats.
     std::vector<std::string>        labels;
     std::vector<std::vector<float>> columns;
 
@@ -329,16 +329,11 @@ void vcf_to_vnf(const fs::path& input,
             "No usable variant sites found in " + input.string() +
             " (every site was monomorphic, uncalled, or lacked a GT field).");
 
-    // Flatten column-major accumulation into the row-major payload PNF expects.
-    const size_t num_features = labels.size();
-    std::vector<float> flat(num_samples * num_features);
-    for (size_t s = 0; s < num_samples; ++s)
-        for (size_t j = 0; j < num_features; ++j)
-            flat[s * num_features + j] = columns[j][s];
-
-    numeric::write_pnf(output, sample_ids, labels, flat,
-                       fs::absolute(input).string(),
-                       het_mode_name(opts.het_mode));
+    // Written row by row from the columns: a row-major copy would double the
+    // conversion's peak memory.
+    numeric::write_pnf_columns(output, sample_ids, labels, columns,
+                               fs::absolute(input).string(),
+                               het_mode_name(opts.het_mode));
 }
 
 } // namespace vcf

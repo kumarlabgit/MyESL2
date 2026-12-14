@@ -27,6 +27,55 @@ std::vector<std::string> split_char(const std::string& s, char delim) {
 
 } // anonymous namespace
 
+namespace {
+
+// Opens `output` and writes the PNF header, streamed rather than assembled, so
+// the labels are not held a second time as one string.
+std::ofstream open_pnf(
+    const std::filesystem::path& output,
+    const std::vector<std::string>& seq_ids,
+    const std::vector<std::string>& feature_labels,
+    const std::string& source_path,
+    const std::string& het_mode)
+{
+    std::ofstream out(output, std::ios::binary);
+    if (!out)
+        throw std::runtime_error("Cannot open output file for writing: " + output.string());
+
+    auto write_joined = [&](const std::vector<std::string>& items) {
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (i > 0) out << ';';
+            out << items[i];
+        }
+    };
+
+    out << "VERSION=1\n";
+    out << "source_path=" << source_path << "\n";
+    // Size and mtime of the input, so a file replaced in place at the same path
+    // is detected as stale rather than silently reused.
+    {
+        auto st = pipeline_utils::stamp_of(source_path);
+        out << "source_size=" << std::to_string(st.size) << "\n";
+        out << "source_mtime=" << std::to_string(st.mtime) << "\n";
+    }
+    out << "num_sequences=" << std::to_string(seq_ids.size()) << "\n";
+    out << "num_features=" << std::to_string(feature_labels.size()) << "\n";
+    out << "seq_ids=";
+    write_joined(seq_ids);
+    out << "\n";
+    out << "feature_labels=";
+    write_joined(feature_labels);
+    out << "\n";
+    // Written only for VCF-derived caches; absent keys are ignored by the reader,
+    // so .pnf files stay byte-identical to those produced before this field existed.
+    if (!het_mode.empty())
+        out << "het_mode=" << het_mode << "\n";
+    out << "END_METADATA\n";
+    return out;
+}
+
+} // namespace
+
 void write_pnf(
     const std::filesystem::path& output,
     const std::vector<std::string>& seq_ids,
@@ -35,54 +84,49 @@ void write_pnf(
     const std::string& source_path,
     const std::string& het_mode)
 {
-    const uint32_t num_sequences = static_cast<uint32_t>(seq_ids.size());
-    const uint32_t num_features  = static_cast<uint32_t>(feature_labels.size());
-
     const uint64_t expected =
-        static_cast<uint64_t>(num_sequences) * static_cast<uint64_t>(num_features);
+        static_cast<uint64_t>(seq_ids.size()) * static_cast<uint64_t>(feature_labels.size());
     if (row_major_data.size() != expected)
         throw std::runtime_error(
             "write_pnf: payload has " + std::to_string(row_major_data.size()) +
-            " values but " + std::to_string(num_sequences) + " x " +
-            std::to_string(num_features) + " = " + std::to_string(expected) +
+            " values but " + std::to_string(seq_ids.size()) + " x " +
+            std::to_string(feature_labels.size()) + " = " + std::to_string(expected) +
             " were expected for " + output.string());
 
-    auto join_semicolons = [](const std::vector<std::string>& items) {
-        std::string joined;
-        for (size_t i = 0; i < items.size(); ++i) {
-            if (i > 0) joined += ';';
-            joined += items[i];
-        }
-        return joined;
-    };
-
-    std::string metadata;
-    metadata += "VERSION=1\n";
-    metadata += "source_path=" + source_path + "\n";
-    // Size and mtime of the input, so a file replaced in place at the same path
-    // is detected as stale rather than silently reused.
-    {
-        auto st = pipeline_utils::stamp_of(source_path);
-        metadata += "source_size=" + std::to_string(st.size) + "\n";
-        metadata += "source_mtime=" + std::to_string(st.mtime) + "\n";
-    }
-    metadata += "num_sequences=" + std::to_string(num_sequences) + "\n";
-    metadata += "num_features=" + std::to_string(num_features) + "\n";
-    metadata += "seq_ids=" + join_semicolons(seq_ids) + "\n";
-    metadata += "feature_labels=" + join_semicolons(feature_labels) + "\n";
-    // Written only for VCF-derived caches; absent keys are ignored by the reader,
-    // so .pnf files stay byte-identical to those produced before this field existed.
-    if (!het_mode.empty())
-        metadata += "het_mode=" + het_mode + "\n";
-    metadata += "END_METADATA\n";
-
-    std::ofstream out(output, std::ios::binary);
-    if (!out)
-        throw std::runtime_error("Cannot open output file for writing: " + output.string());
-
-    out.write(metadata.data(), static_cast<std::streamsize>(metadata.size()));
+    std::ofstream out = open_pnf(output, seq_ids, feature_labels, source_path, het_mode);
     out.write(reinterpret_cast<const char*>(row_major_data.data()),
               static_cast<std::streamsize>(row_major_data.size() * sizeof(float)));
+
+    if (!out)
+        throw std::runtime_error("Write failed for: " + output.string());
+}
+
+void write_pnf_columns(
+    const std::filesystem::path& output,
+    const std::vector<std::string>& seq_ids,
+    const std::vector<std::string>& feature_labels,
+    const std::vector<std::vector<float>>& columns,
+    const std::string& source_path,
+    const std::string& het_mode)
+{
+    const size_t S = seq_ids.size(), F = feature_labels.size();
+    if (columns.size() != F)
+        throw std::runtime_error(
+            "write_pnf: " + std::to_string(columns.size()) + " columns but " +
+            std::to_string(F) + " labels for " + output.string());
+    for (const auto& c : columns)
+        if (c.size() != S)
+            throw std::runtime_error(
+                "write_pnf: a column has " + std::to_string(c.size()) + " values but " +
+                std::to_string(S) + " were expected for " + output.string());
+
+    std::ofstream out = open_pnf(output, seq_ids, feature_labels, source_path, het_mode);
+    std::vector<float> row(F);
+    for (size_t s = 0; s < S && out; ++s) {
+        for (size_t j = 0; j < F; ++j) row[j] = columns[j][s];
+        out.write(reinterpret_cast<const char*>(row.data()),
+                  static_cast<std::streamsize>(F * sizeof(float)));
+    }
 
     if (!out)
         throw std::runtime_error("Write failed for: " + output.string());

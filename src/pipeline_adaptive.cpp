@@ -16,12 +16,13 @@ namespace pipeline {
 
 namespace {
 
-// Count non-zero hypothesis samples in hyp_path
-static uint32_t count_hyp_samples(const fs::path& hyp_path)
+// Count the positive and negative hypothesis samples in hyp_path
+struct HypCounts { uint32_t pos = 0, neg = 0; uint32_t total() const { return pos + neg; } };
+static HypCounts count_hyp_samples(const fs::path& hyp_path)
 {
     std::ifstream f(hyp_path);
     if (!f) throw std::runtime_error("adaptive_train: cannot open hypothesis file: " + hyp_path.string());
-    uint32_t count = 0;
+    HypCounts count;
     std::string line;
     while (std::getline(f, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -30,7 +31,8 @@ static uint32_t count_hyp_samples(const fs::path& hyp_path)
         if (delim == std::string::npos) delim = line.find(' ');
         if (delim == std::string::npos) continue;
         double val = std::stod(line.substr(delim + 1));
-        if (val != 0.0) ++count;
+        if (val > 0.0) ++count.pos;
+        else if (val < 0.0) ++count.neg;
     }
     return count;
 }
@@ -130,7 +132,8 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
     // ----------------------------------------------------------------
     auto sizes = pipeline::encode_sizes(enc_opts);
 
-    uint32_t N = count_hyp_samples(enc_opts.hyp_path);
+    const HypCounts hyp_counts = count_hyp_samples(enc_opts.hyp_path);
+    uint32_t N = hyp_counts.total();
     if (N == 0) throw std::runtime_error("adaptive_train: no non-zero hypothesis samples found");
 
     // ----------------------------------------------------------------
@@ -154,12 +157,38 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
     memory_model::Run mem_run;
     mem_run.samples     = N;
     mem_run.solver_rows = N;
+    // Class balancing up/down solves on as many rows of each class as the
+    // larger/smaller one has, beside the unbalanced matrix encode built.
+    if ((enc_opts.class_bal == "up" || enc_opts.class_bal == "down")
+        && hyp_counts.pos > 0 && hyp_counts.neg > 0) {
+        mem_run.balanced    = true;
+        mem_run.solver_rows = 2 * (enc_opts.class_bal == "up"
+            ? std::max(hyp_counts.pos, hyp_counts.neg)
+            : std::min(hyp_counts.pos, hyp_counts.neg));
+    }
     mem_run.fp64        = (enc_opts.precision == regression::Precision::FP64);
     mem_run.tabular     = (pre_cfg.datatype == "numeric" || pre_cfg.datatype == "vcf");
     mem_run.solver_threads = std::max(1u, std::min(train_opts.threads,
         static_cast<unsigned int>(enc_opts.lambda_count)));
+    // Chunk and combo lists name one file per line, so no column is in two
+    // groups: an overlap method's field has one entry per column.
     mem_run.coef_vectors = memory_model::coef_vectors(train_opts.method, 1.0);
     mem_run.nfolds      = enc_opts.nfolds;
+    {
+        const std::string method = train_opts.method.empty()
+            ? std::string("sg_lasso_logisticr") : train_opts.method;
+        if (method != "none" && regression::method_uses_field(method)) {
+            mem_run.field_entries = 1.0;
+            const std::string m = regression::resolve_method_alias(method);
+            mem_run.expanded_labels = (m == "ol_sg_lasso_logisticr" || m == "ol_sg_lasso_leastr");
+        }
+        // Labels are the gene name, then a position and allele ("_123_A", or
+        // "_chr1:12345_A" for VCF).
+        double stem_chars = 0;
+        for (auto& entry : ordered) stem_chars += entry.first.size();
+        mem_run.label_length = stem_chars / static_cast<double>(ordered.size())
+                             + (pre_cfg.datatype == "vcf" ? 16.0 : 8.0);
+    }
     const memory_model::Storage storage =
         (enc_opts.matrix_storage == "packed"
          || (enc_opts.matrix_storage == "auto" && !mem_run.tabular))

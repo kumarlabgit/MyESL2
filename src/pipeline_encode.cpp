@@ -22,6 +22,7 @@
 #include <numeric>
 #include <optional>
 #include <unordered_map>
+#include <string_view>
 #include <algorithm>
 #include <random>
 #include <atomic>
@@ -236,6 +237,19 @@ EncodeResult encode(const EncodeOptions& opts)
         const double expansion = all_fasta_paths.empty() ? 1.0
             : static_cast<double>(refs) / static_cast<double>(all_fasta_paths.size());
         mem_run.coef_vectors = memory_model::coef_vectors(opts.method, expansion);
+        const std::string method = opts.method.empty() ? std::string("sg_lasso_logisticr") : opts.method;
+        if (method != "none" && regression::method_uses_field(method)) {
+            mem_run.field_entries = std::max(1.0, expansion);
+            const std::string m = regression::resolve_method_alias(method);
+            mem_run.expanded_labels = (m == "ol_sg_lasso_logisticr" || m == "ol_sg_lasso_leastr");
+        }
+        // Mean label length until the labels are known: the gene name, then a
+        // position and allele ("_123_A", or "_chr1:12345_A" for VCF).
+        double stem_chars = 0;
+        for (auto& p : all_fasta_paths) stem_chars += pipeline_utils::input_stem(p).size();
+        mem_run.label_length = (all_fasta_paths.empty() ? 30.0
+                                : stem_chars / static_cast<double>(all_fasta_paths.size()))
+                             + (pre.datatype == "vcf" ? 16.0 : 8.0);
     }
     // FASTA can always be packed and numeric never; VCF can if its genotype
     // values fit a table, assumed until they are read.
@@ -273,7 +287,7 @@ EncodeResult encode(const EncodeOptions& opts)
         // Both cache formats share the PNF on-disk layout, so assembly is
         // identical; VCF additionally runs the allele-column filter below.
         const bool is_vcf = (pre.datatype == "vcf");
-        if (want_packed && !is_vcf)
+        if (opts.matrix_storage == "packed" && !is_vcf)
             throw std::runtime_error(
                 "--matrix-storage packed needs FASTA or VCF input; numeric input is always dense");
         const char* cache_ext = is_vcf ? ".vnf" : ".pnf";
@@ -333,7 +347,9 @@ EncodeResult encode(const EncodeOptions& opts)
                     int idx;
                     {
                         std::lock_guard<std::mutex> lock(queue_mutex);
-                        if (work_queue.empty() || mem_exceeded.load()) break;
+                        // Stop early only when the overflow will abort the run;
+                        // with disable_mc every file is still encoded.
+                        if (work_queue.empty() || (mem_exceeded.load() && !opts.disable_mc)) break;
                         idx = work_queue.front();
                         work_queue.pop();
                     }
@@ -341,7 +357,10 @@ EncodeResult encode(const EncodeOptions& opts)
                     nr.stem = pnf_paths[idx].stem().string();
                     try {
                         auto meta = numeric::read_pnf_metadata(pnf_paths[idx]);
-                        nr.feature_labels = meta.feature_labels;
+                        // Moved, not copied: reading the data needs only the
+                        // counts and offsets, and long labels (VCF contigs,
+                        // indel alleles) would otherwise be held twice.
+                        nr.feature_labels = std::move(meta.feature_labels);
 
                         std::unordered_map<std::string, uint32_t> id_to_row;
                         for (uint32_t s = 0; s < meta.num_sequences; ++s)
@@ -415,60 +434,66 @@ EncodeResult encode(const EncodeOptions& opts)
                 if (nr.failed) continue;
 
                 const size_t ncols = nr.columns.size();
-                // Group this file's columns by site, preserving first-seen order.
-                // Labels are "{chrom}:{pos}_{allele}" — split at the LAST '_' so
-                // chromosome names containing underscores stay intact.
-                std::vector<std::string> site_order;
-                std::unordered_map<std::string, std::vector<size_t>> site_cols;
-                std::vector<size_t> carriers(ncols, 0);
-                for (size_t j = 0; j < ncols; ++j) {
-                    for (uint32_t i = 0; i < N; ++i)
-                        if (nr.columns[j][i] != 0.0f) ++carriers[j];
-                    const std::string& lab = nr.feature_labels[j];
-                    size_t us = lab.rfind('_');
-                    std::string site = (us == std::string::npos) ? lab : lab.substr(0, us);
-                    auto it = site_cols.find(site);
-                    if (it == site_cols.end()) {
-                        site_order.push_back(site);
-                        site_cols.emplace(site, std::vector<size_t>{j});
-                    } else {
-                        it->second.push_back(j);
-                    }
-                }
-
                 std::vector<bool> keep(ncols, false);
                 size_t var_sites = 0;
-                for (const auto& site : site_order) {
-                    const auto& cols = site_cols[site];
-
-                    // Alleles carried by at least one selected sample.
-                    size_t observed = 0, total_carriers = 0, major = cols.front();
-                    for (size_t j : cols) {
-                        if (carriers[j] > 0) ++observed;
-                        total_carriers += carriers[j];
-                        // Ties resolve to the lexicographically smaller allele label,
-                        // generalising the FASTA encoder's lowest-ASCII tie-break.
-                        if (carriers[j] > carriers[major] ||
-                            (carriers[j] == carriers[major] &&
-                             nr.feature_labels[j] < nr.feature_labels[major]))
-                            major = j;
+                {
+                    // Group this file's columns by site, preserving first-seen order.
+                    // Labels are "{chrom}:{pos}_{allele}" — split at the LAST '_' so
+                    // chromosome names containing underscores stay intact. Sites are
+                    // views into the labels, which stay put until this block ends.
+                    std::vector<std::string_view> site_order;
+                    std::unordered_map<std::string_view, std::vector<size_t>> site_cols;
+                    std::vector<size_t> carriers(ncols, 0);
+                    for (size_t j = 0; j < ncols; ++j) {
+                        for (uint32_t i = 0; i < N; ++i)
+                            if (nr.columns[j][i] != 0.0f) ++carriers[j];
+                        const std::string_view lab = nr.feature_labels[j];
+                        size_t us = lab.rfind('_');
+                        std::string_view site = (us == std::string_view::npos) ? lab : lab.substr(0, us);
+                        auto it = site_cols.find(site);
+                        if (it == site_cols.end()) {
+                            site_order.push_back(site);
+                            site_cols.emplace(site, std::vector<size_t>{j});
+                        } else {
+                            it->second.push_back(j);
+                        }
                     }
-                    if (observed < 2) continue;                                  // monomorphic
-                    if (total_carriers - carriers[major] <
-                        static_cast<size_t>(min_minor)) continue;                // site-level
 
-                    bool site_kept = false;
-                    for (size_t j : cols) {
-                        if (opts.drop_major && j == major) continue;
-                        if (carriers[j] < static_cast<size_t>(min_minor)) continue;
-                        keep[j] = true;
-                        site_kept = true;
+                    for (const auto& site : site_order) {
+                        const auto& cols = site_cols[site];
+
+                        // Alleles carried by at least one selected sample.
+                        size_t observed = 0, total_carriers = 0, major = cols.front();
+                        for (size_t j : cols) {
+                            if (carriers[j] > 0) ++observed;
+                            total_carriers += carriers[j];
+                            // Ties resolve to the lexicographically smaller allele label,
+                            // generalising the FASTA encoder's lowest-ASCII tie-break.
+                            if (carriers[j] > carriers[major] ||
+                                (carriers[j] == carriers[major] &&
+                                 nr.feature_labels[j] < nr.feature_labels[major]))
+                                major = j;
+                        }
+                        if (observed < 2) continue;                                  // monomorphic
+                        if (total_carriers - carriers[major] <
+                            static_cast<size_t>(min_minor)) continue;                // site-level
+
+                        bool site_kept = false;
+                        for (size_t j : cols) {
+                            if (opts.drop_major && j == major) continue;
+                            if (carriers[j] < static_cast<size_t>(min_minor)) continue;
+                            keep[j] = true;
+                            site_kept = true;
+                        }
+                        if (site_kept) ++var_sites;
                     }
-                    if (site_kept) ++var_sites;
                 }
 
                 std::vector<std::string>        kept_labels;
                 std::vector<std::vector<float>> kept_columns;
+                const size_t n_keep = static_cast<size_t>(std::count(keep.begin(), keep.end(), true));
+                kept_labels.reserve(n_keep);
+                kept_columns.reserve(n_keep);
                 for (size_t j = 0; j < ncols; ++j) {
                     if (!keep[j]) { ++dropped_cols; continue; }
                     kept_labels.push_back(std::move(nr.feature_labels[j]));
@@ -492,12 +517,16 @@ EncodeResult encode(const EncodeOptions& opts)
                       << (opts.drop_major ? ", drop-major-allele" : "") << ")\n";
         }
 
+        uint64_t label_chars = 0;  // of the "{stem}_{feature}" labels train maps
         for (auto& nr : num_results) {
             for (auto& m : nr.missing_sequences) all_missing.push_back(m);
             if (nr.failed) { ++failed_count; continue; }
             total_cols += nr.columns.size();
+            for (auto& l : nr.feature_labels) label_chars += nr.stem.size() + 1 + l.size();
             ++n_aligned;
         }
+        if (total_cols > 0)
+            mem_run.label_length = static_cast<double>(label_chars) / static_cast<double>(total_cols);
         // Packing needs every genotype value in one table of at most four, 0
         // included: 0, 0.5 and 1 for diploid dosage, 0 and 1 for the other het
         // modes, thirds for triploid dosage.
@@ -808,7 +837,9 @@ EncodeResult encode(const EncodeOptions& opts)
                     int idx;
                     {
                         std::lock_guard<std::mutex> lock(queue_mutex);
-                        if (work_queue.empty() || mem_exceeded.load()) break;
+                        // Stop early only when the overflow will abort the run;
+                        // with disable_mc every file is still encoded.
+                        if (work_queue.empty() || (mem_exceeded.load() && !opts.disable_mc)) break;
                         idx = work_queue.front();
                         work_queue.pop();
                     }
@@ -871,6 +902,7 @@ EncodeResult encode(const EncodeOptions& opts)
 
         // Compute total columns and per-gene column counts
         std::vector<size_t> result_col_counts(total_encode, 0);
+        uint64_t label_chars = 0;  // of the "{stem}_{pos}_{allele}" labels train maps
         for (int ri = 0; ri < total_encode; ++ri) {
             if (metas[ri].failed) { ++failed_count; continue; }
             size_t ncols = metas[ri].num_cols
@@ -878,8 +910,14 @@ EncodeResult encode(const EncodeOptions& opts)
                          + metas[ri].num_tiered_minor_cols;
             result_col_counts[ri] = ncols;
             total_cols += ncols;
+            // the stem, two '_', the allele and the position's first digit
+            label_chars += ncols * (metas[ri].stem.size() + 4);
+            for (auto& pa : metas[ri].map)
+                for (uint32_t p = pa.first; p >= 10; p /= 10) ++label_chars;
             ++n_aligned;
         }
+        if (total_cols > 0)
+            mem_run.label_length = static_cast<double>(label_chars) / static_cast<double>(total_cols);
 
         {
             auto choice = plan(total_cols, opts.max_mem);

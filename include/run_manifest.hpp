@@ -63,16 +63,26 @@ inline bool is_info_key  (const std::string& k) { return k.rfind("info.",   0) =
 inline bool is_encoded_key(const std::string& k) { return k.rfind("encoded.", 0) == 0; }
 
 /// Whether `v` is a value a key implicitly had in manifests written before it
-/// existed. Every run before --matrix-storage stored its matrix dense, which
-/// is what "auto" and "dense" request.
+/// existed. Every run before --matrix-storage stored its matrix dense.
 inline bool implicit_value(const std::string& k, const std::string& v)
 {
-    if (k == "encoded.matrix_storage")  return v == "dense";
-    if (k == "identity.matrix_storage") return v == "auto" || v == "dense";
-    return false;
+    return k == "encoded.matrix_storage" && v == "dense";
 }
 
 using Manifest = std::map<std::string, std::string>;
+
+/// Whether two --matrix-storage requests (identity.matrix_storage, "" when a
+/// manifest predates the key) ask for the stored run's matrix. "auto" asks for
+/// whatever the stored run's auto resolved to (encoded.matrix_storage, dense
+/// before that key existed), so a resume may name that storage, or pass auto
+/// after naming it; the post-encode check compares the storage actually built.
+inline bool same_storage_request(const Manifest& stored, const std::string& a, const std::string& b)
+{
+    auto enc = stored.find("encoded.matrix_storage");
+    const std::string resolved = enc != stored.end() ? enc->second : "dense";
+    auto as = [&](const std::string& x) { return (x.empty() || x == "auto") ? resolved : x; };
+    return as(a) == as(b);
+}
 
 inline void write(const fs::path& output_dir, const Manifest& m)
 {
@@ -122,13 +132,16 @@ inline Diff compare(const Manifest& stored, const Manifest& now, bool include_la
         if (is_layout_key(k)) d.layout.push_back(line);
         else                  d.identity.push_back(line);
     };
+    auto storage_request = [&](const std::string& k, const std::string& a, const std::string& b) {
+        return k == "identity.matrix_storage" && same_storage_request(stored, a, b);
+    };
     for (const auto& [k, v] : stored) {
         auto it = now.find(k);
         if (it == now.end())      note(k, v, "");
-        else if (it->second != v) note(k, v, it->second);
+        else if (it->second != v && !storage_request(k, v, it->second)) note(k, v, it->second);
     }
     for (const auto& [k, v] : now)
-        if (!stored.count(k) && !implicit_value(k, v)) note(k, "", v);
+        if (!stored.count(k) && !implicit_value(k, v) && !storage_request(k, "", v)) note(k, "", v);
     return d;
 }
 
@@ -161,6 +174,14 @@ inline void enforce(const fs::path& output_dir, const Manifest& now,
     if (!force) {
         msg = "--resume refused: settings differ from the run being resumed:\n";
         for (const auto& l : d.identity) msg += "  " + l + "\n";
+        // auto chose differently: say why, and how to keep the stored storage.
+        auto st = stored.find("encoded.matrix_storage");
+        auto nw = now.find("encoded.matrix_storage");
+        if (st != stored.end() && nw != now.end() && st->second != nw->second)
+            msg += "--matrix-storage auto chose " + nw->second + " here and " + st->second
+                 + " in the stored run: it picks from the estimated peak memory, which also "
+                   "depends on --max-mem and --threads. Pass --matrix-storage " + st->second
+                 + " to keep the stored run's storage.\n";
         msg += "Re-run with the original settings, use --resume-force to override, "
                "or train into a fresh output directory.";
         throw std::runtime_error(msg);
