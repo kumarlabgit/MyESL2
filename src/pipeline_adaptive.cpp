@@ -11,7 +11,6 @@
 #include <unordered_map>
 #include <cmath>
 #include <iostream>
-#include <thread>
 
 namespace pipeline {
 
@@ -190,17 +189,20 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
         mem_run.label_length = stem_chars / static_cast<double>(ordered.size())
                              + (pre_cfg.datatype == "vcf" ? 16.0 : 8.0);
     }
+    // Each FASTA encode worker reads a whole alignment at a time. Encode runs
+    // as many workers as fit, down to one, so a combo or the final list needs
+    // room for one alignment buffer, the largest it contains; never for one
+    // per thread, which would make the genes chosen depend on --threads.
+    std::unordered_map<std::string, uint64_t> alignment_bytes;  // stem -> .pff size
+    uint64_t largest_alignment = 0;
     if (!mem_run.tabular) {
-        // Each FASTA encode worker reads a whole alignment at a time.
-        unsigned int workers = pre_cfg.num_threads;
-        if (workers == 0) workers = std::max(1u, std::thread::hardware_concurrency());
-        std::vector<uint64_t> pff_bytes;
         for (auto& entry : ordered) {
             std::error_code ec;
             const auto sz = fs::file_size(pre_cfg.cache_dir / (entry.first + ".pff"), ec);
-            if (!ec) pff_bytes.push_back(sz);
+            if (ec) continue;
+            alignment_bytes[entry.first] = sz;
+            largest_alignment = std::max<uint64_t>(largest_alignment, sz);
         }
-        mem_run.encode_scratch = memory_model::largest_sum(std::move(pff_bytes), workers);
     }
     const memory_model::Storage storage =
         (enc_opts.matrix_storage == "packed"
@@ -213,10 +215,19 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
     const uint64_t per_col = (memory_model::estimate(storage, kSlopeCols, mem_run).peak() - fixed
                               + kSlopeCols - 1) / kSlopeCols;
     std::cout << "[adaptive] sizing chunks for " << memory_model::name(storage)
-              << " storage: " << per_col << " bytes per column\n";
-    // Each combo merges two chunks; peak = 2×chunk_cost + fixed ≤ max_mem
-    uint64_t target = (enc_opts.max_mem > fixed)
-        ? (enc_opts.max_mem - fixed) / 2
+              << " storage: " << per_col << " bytes per column";
+    if (largest_alignment > 0)
+        std::cout << ", plus one alignment buffer of up to " << fmt_mb(largest_alignment);
+    std::cout << "\n";
+    // Each combo merges two chunks and reads one alignment at a time at
+    // least; peak = 2×chunk_cost + largest alignment + fixed ≤ max_mem.
+    if (largest_alignment > 0 && enc_opts.max_mem <= fixed + largest_alignment)
+        throw std::runtime_error(
+            "adaptive_sparsification: the largest alignment (" + fmt_mb(largest_alignment)
+            + ") does not fit max_mem beside the run's fixed costs (" + fmt_mb(fixed)
+            + "); try increasing max_mem");
+    uint64_t target = (enc_opts.max_mem > fixed + largest_alignment)
+        ? (enc_opts.max_mem - fixed - largest_alignment) / 2
         : 0;
 
     using StemEntry = std::pair<std::string, fs::path>;
@@ -341,12 +352,16 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
     for (auto& [stem, path] : ordered)
         stem_to_path[stem] = path;
 
+    uint64_t chosen_buffer = 0;  // the largest alignment chosen: one worker's buffer
     for (auto& [score, stem] : ranked) {
         if (!sizes.count(stem)) continue;
         uint64_t cost = sizes.at(stem) * per_col;
-        if (total_bytes + cost <= final_budget) {
+        auto ab = alignment_bytes.find(stem);
+        const uint64_t buffer = std::max(chosen_buffer, ab == alignment_bytes.end() ? 0 : ab->second);
+        if (total_bytes + cost + buffer <= final_budget) {
             chosen_stems.emplace_back(stem, stem_to_path[stem]);
             total_bytes += cost;
+            chosen_buffer = buffer;
         }
     }
 

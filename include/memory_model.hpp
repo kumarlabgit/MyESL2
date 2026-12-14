@@ -12,7 +12,7 @@
 //
 //   encode   the matrix being built, plus anything built alongside it:
 //              - each FASTA encode worker reads a whole alignment at a time
-//                (encode_scratch);
+//                (encode_scratch); choose() runs as many workers as fit;
 //              - numeric/VCF input holds every column as its own float vector,
 //                with its label, until the matrix is assembled;
 //              - class balancing up/down builds the balanced matrix while the
@@ -38,7 +38,8 @@
 //     ~135-character labels dense 385 / 344, packed 263 / 260;
 //     the same with 16 threads and 40% nonzero weights, packed 263 / 260
 //   FASTA, 4 alignments of 84 x 1,000,000 positions, 22,910 columns:
-//     1 thread 117 / 94, 4 threads 358 / 335
+//     1 thread 117 / 94, 4 threads 358 / 335; with aln_10 added, 4 threads
+//     asked, under 250 MB: 2 workers 204 / 180, under 300 MB: 3 workers 284 / 260
 // Label and solver figures are rounded up, so the model errs toward
 // overestimating; the fixed baseline makes it ~20 MB high on tiny runs.
 // ---------------------------------------------------------------------------
@@ -118,17 +119,30 @@ struct Run {
     /// also held once for the run.
     bool     expanded_labels = false;
     /// Bytes encode workers hold beside the matrix: for FASTA one raw
-    /// alignment (sequences x positions) per worker, see largest_sum().
+    /// alignment (sequences x positions) per worker. choose() sets it from
+    /// worker_scratch() for the worker count it settles on.
     uint64_t encode_scratch = 0;
 };
 
-/// The sum of the `n` largest of `sizes`: what `n` workers hold at once when
-/// each holds one item.
-inline uint64_t largest_sum(std::vector<uint64_t> sizes, size_t n)
+/// What w workers hold at once when each holds one item, for w = 1..n:
+/// element w-1 is the sum of the w largest `sizes`. Empty if `sizes` is.
+inline std::vector<uint64_t> worker_scratch(std::vector<uint64_t> sizes, unsigned n)
 {
-    n = std::min(n, sizes.size());
-    std::partial_sort(sizes.begin(), sizes.begin() + n, sizes.end(), std::greater<>());
-    return std::accumulate(sizes.begin(), sizes.begin() + n, uint64_t(0));
+    std::sort(sizes.begin(), sizes.end(), std::greater<>());
+    sizes.resize(std::min<size_t>(std::max(1u, n), sizes.size()));
+    std::partial_sum(sizes.begin(), sizes.end(), sizes.begin());
+    return sizes;
+}
+
+/// The most workers, from 1 to `n`, whose scratch fits beside `fixed` bytes
+/// under `max_mem` (0 = unlimited); 1 when none does.
+inline unsigned workers_within(const std::vector<uint64_t>& scratch, uint64_t fixed,
+                               uint64_t max_mem, unsigned n)
+{
+    unsigned w = std::max(1u, std::min<unsigned>(n, scratch.empty() ? n : static_cast<unsigned>(scratch.size())));
+    if (max_mem == 0 || scratch.empty()) return w;
+    while (w > 1 && fixed + scratch[w - 1] > max_mem) --w;
+    return w;
 }
 
 inline uint64_t matrix_bytes(Storage s, uint64_t rows, uint64_t cols, bool fp64)
@@ -179,27 +193,44 @@ inline Estimate estimate(Storage s, uint64_t cols, const Run& r)
     return e;
 }
 
-/// The storage to use under a --max-mem budget (0 = unlimited): the requested
-/// one, or for "auto" dense if it fits and else packed when the data can be
-/// packed. `fits` reports whether the chosen storage fits.
-struct Choice { Storage storage; Estimate est; bool fits; };
+/// The storage and encode worker count to use under a --max-mem budget
+/// (0 = unlimited): the requested storage, or for "auto" dense if it fits with
+/// any worker count and else packed when the data can be packed; then the
+/// most workers, up to `workers`, that fit. `scratch` is worker_scratch() of
+/// what each worker holds (empty: nothing, and `workers` is kept). `fits`
+/// reports whether the choice fits; when nothing does, `workers` is the most
+/// that do not raise the peak above what one worker needs, so a run over
+/// budget because of its matrix still encodes in parallel.
+struct Choice { Storage storage; Estimate est; bool fits; unsigned workers; };
 
 inline Choice choose(const std::string& requested, bool packable, uint64_t cols,
-                     const Run& r, uint64_t max_mem)
+                     Run r, uint64_t max_mem,
+                     const std::vector<uint64_t>& scratch = {}, unsigned workers = 1)
 {
     auto fits = [&](const Estimate& e) { return max_mem == 0 || e.peak() <= max_mem; };
-    if (requested == "dense" || (requested != "packed" && !packable)) {
-        Estimate e = estimate(Storage::Dense, cols, r);
-        return {Storage::Dense, e, fits(e)};
-    }
-    if (requested == "packed") {
-        Estimate e = estimate(Storage::Packed, cols, r);
-        return {Storage::Packed, e, fits(e)};
-    }
-    Estimate d = estimate(Storage::Dense, cols, r);
-    if (fits(d)) return {Storage::Dense, d, true};
-    Estimate p = estimate(Storage::Packed, cols, r);
-    return {Storage::Packed, p, fits(p)};
+    auto best = [&](Storage s) {
+        auto at = [&](unsigned w) {
+            r.encode_scratch = scratch.empty() ? 0 : scratch[w - 1];
+            Choice c{s, estimate(s, cols, r), false, scratch.empty() ? workers : w};
+            c.fits = fits(c.est);
+            return c;
+        };
+        const unsigned top = scratch.empty() ? 1u
+            : std::max(1u, std::min<unsigned>(workers, static_cast<unsigned>(scratch.size())));
+        if (max_mem == 0) return at(top);
+        const Choice one = at(1);
+        const uint64_t limit = one.fits ? max_mem : one.est.peak();
+        for (unsigned w = top; w > 1; --w) {
+            Choice c = at(w);
+            if (c.est.peak() <= limit) return c;
+        }
+        return one;
+    };
+    if (requested == "dense" || (requested != "packed" && !packable)) return best(Storage::Dense);
+    if (requested == "packed") return best(Storage::Packed);
+    Choice d = best(Storage::Dense);
+    if (d.fits) return d;
+    return best(Storage::Packed);
 }
 
 } // namespace memory_model

@@ -254,8 +254,13 @@ EncodeResult encode(const EncodeOptions& opts)
     // FASTA can always be packed and numeric never; VCF can if its genotype
     // values fit a table, assumed until they are read.
     bool packable = (pre.datatype != "numeric");
+    // FASTA encode workers each hold a whole alignment; the model runs as many
+    // as fit (memory_model::choose). Set in the FASTA branch.
+    std::vector<uint64_t> worker_scratch;
+    unsigned int encode_workers = num_threads;
     auto plan = [&](uint64_t cols, uint64_t budget) {
-        return memory_model::choose(opts.matrix_storage, packable, cols, mem_run, budget);
+        return memory_model::choose(opts.matrix_storage, packable, cols, mem_run, budget,
+                                    worker_scratch, encode_workers);
     };
     auto describe = [&](const memory_model::Choice& c, uint64_t cols) {
         return fmt_bytes(c.est.peak()) + " (" + memory_model::name(c.storage) + " matrix "
@@ -798,20 +803,37 @@ EncodeResult encode(const EncodeOptions& opts)
         int total_encode = static_cast<int>(pff_paths.size());
         {
             // Each worker reads a whole alignment at a time; long alignments
-            // make that rival the matrix.
+            // make that rival the matrix, so encode runs fewer workers when
+            // their buffers would not fit max_mem.
             std::vector<uint64_t> pff_bytes;
             for (auto& p : pff_paths) {
                 std::error_code ec;
                 const auto sz = fs::file_size(p, ec);
                 if (!ec) pff_bytes.push_back(sz);
             }
-            mem_run.encode_scratch = memory_model::largest_sum(std::move(pff_bytes), std::max(1u, num_threads));
+            worker_scratch = memory_model::worker_scratch(std::move(pff_bytes), num_threads);
+            encode_workers = std::max(1u, std::min(num_threads, static_cast<unsigned int>(total_encode)));
+            // Pass 1 holds the buffers before a column is counted: settle its
+            // workers now, and refuse now if even one alignment does not fit.
+            auto c = plan(0, opts.max_mem);
+            encode_workers = c.workers;
+            if (!c.fits) {
+                const std::string msg = "max_mem_exceeded: reading the largest alignment ("
+                    + fmt_bytes(worker_scratch.empty() ? 0 : worker_scratch[0])
+                    + ") needs an estimated " + fmt_bytes(c.est.peak())
+                    + " before any column is encoded, beyond max_mem (" + fmt_bytes(opts.max_mem) + ")";
+                if (!opts.disable_mc) throw std::runtime_error(msg);
+                std::cout << "[max_mem] warning: " << msg << " (ignored)\n";
+            }
         }
 
         std::cout << "\n--- Phase 2: Encoding (two-pass) ---\n";
         std::cout << "  Alignments to encode: " << total_encode << "\n";
         std::cout << "  Min-minor threshold:  " << min_minor << "\n";
-        std::cout << "  Worker threads:       " << num_threads << "\n\n";
+        std::cout << "  Worker threads:       " << encode_workers;
+        if (encode_workers < std::min(num_threads, static_cast<unsigned int>(total_encode)))
+            std::cout << " (of " << num_threads << ": each holds a whole alignment, and more would exceed max_mem)";
+        std::cout << "\n\n";
 
         bool skip_x = (pre.datatype == "protein" || pre.datatype == "nucleotide");
 
@@ -892,7 +914,7 @@ EncodeResult encode(const EncodeOptions& opts)
                 }
             };
 
-            unsigned int tc = std::min(num_threads, static_cast<unsigned int>(total_encode));
+            unsigned int tc = std::min(encode_workers, static_cast<unsigned int>(total_encode));
             if (tc == 0) tc = 1;
             std::vector<std::thread> threads;
             threads.reserve(tc);
@@ -929,10 +951,15 @@ EncodeResult encode(const EncodeOptions& opts)
         {
             auto choice = plan(total_cols, opts.max_mem);
             want_packed = (choice.storage == memory_model::Storage::Packed);
+            const unsigned int pass1_workers = encode_workers;
+            encode_workers = choice.workers;  // pass 2 holds the matrix as well
             std::cout << "  Peak memory: " << describe(choice, total_cols);
             if (first_estimate > 0)
                 std::cout << " [estimated " << fmt_bytes(first_estimate) << " at 10%]";
             std::cout << "\n";
+            if (encode_workers < pass1_workers)
+                std::cout << "  Pass 2 worker threads: " << encode_workers
+                          << " (fewer, so the alignment buffers fit beside the matrix)\n";
             check_fit(choice, total_cols);
         }
 
@@ -1078,7 +1105,7 @@ EncodeResult encode(const EncodeOptions& opts)
                 }
             };
 
-            unsigned int tc = std::min(num_threads, static_cast<unsigned int>(total_pass2));
+            unsigned int tc = std::min(encode_workers, static_cast<unsigned int>(total_pass2));
             if (tc == 0) tc = 1;
             std::vector<std::thread> threads;
             threads.reserve(tc);
@@ -1491,6 +1518,18 @@ std::map<std::string, uint64_t> encode_sizes(const EncodeOptions& opts)
         }
         int total_encode = static_cast<int>(pff_paths.size());
         bool skip_x = (pre.datatype == "protein" || pre.datatype == "nucleotide");
+        {
+            // Each worker reads a whole alignment; run as many as fit max_mem.
+            std::vector<uint64_t> pff_bytes;
+            for (auto& p : pff_paths) {
+                std::error_code ec;
+                const auto sz = fs::file_size(p, ec);
+                if (!ec) pff_bytes.push_back(sz);
+            }
+            num_threads = memory_model::workers_within(
+                memory_model::worker_scratch(std::move(pff_bytes), num_threads),
+                memory_model::kBaselineBytes, opts.max_mem, num_threads);
+        }
 
         std::queue<int> work_queue;
         for (int i = 0; i < total_encode; ++i) work_queue.push(i);
