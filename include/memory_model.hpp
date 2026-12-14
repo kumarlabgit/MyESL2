@@ -11,6 +11,8 @@
 // A run peaks either while encode builds the matrix or while train solves:
 //
 //   encode   the matrix being built, plus anything built alongside it:
+//              - each FASTA encode worker reads a whole alignment at a time
+//                (encode_scratch);
 //              - numeric/VCF input holds every column as its own float vector,
 //                with its label, until the matrix is assembled;
 //              - class balancing up/down builds the balanced matrix while the
@@ -33,7 +35,10 @@
 //     leastr 679 / 670, packed 244 / 230
 //   VCF, 120 samples x 300,000 allele columns, 4 threads:
 //     ~17-character labels dense 348 / 303, packed 226 / 193;
-//     ~135-character labels dense 385 / 344, packed 263 / 260
+//     ~135-character labels dense 385 / 344, packed 263 / 260;
+//     the same with 16 threads and 40% nonzero weights, packed 263 / 260
+//   FASTA, 4 alignments of 84 x 1,000,000 positions, 22,910 columns:
+//     1 thread 117 / 94, 4 threads 358 / 335
 // Label and solver figures are rounded up, so the model errs toward
 // overestimating; the fixed baseline makes it ~20 MB high on tiny runs.
 // ---------------------------------------------------------------------------
@@ -43,7 +48,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
+#include <numeric>
 #include <string>
+#include <vector>
 
 namespace memory_model {
 
@@ -109,7 +117,19 @@ struct Run {
     /// ol_sg_lasso writes its weights against one label per field entry,
     /// also held once for the run.
     bool     expanded_labels = false;
+    /// Bytes encode workers hold beside the matrix: for FASTA one raw
+    /// alignment (sequences x positions) per worker, see largest_sum().
+    uint64_t encode_scratch = 0;
 };
+
+/// The sum of the `n` largest of `sizes`: what `n` workers hold at once when
+/// each holds one item.
+inline uint64_t largest_sum(std::vector<uint64_t> sizes, size_t n)
+{
+    n = std::min(n, sizes.size());
+    std::partial_sort(sizes.begin(), sizes.begin() + n, sizes.end(), std::greater<>());
+    return std::accumulate(sizes.begin(), sizes.begin() + n, uint64_t(0));
+}
 
 inline uint64_t matrix_bytes(Storage s, uint64_t rows, uint64_t cols, bool fp64)
 {
@@ -133,7 +153,7 @@ inline Estimate estimate(Storage s, uint64_t cols, const Run& r)
     // Encode builds in float (dense) or codes (packed), then balances, then
     // (dense fp64) converts.
     const uint64_t built = matrix_bytes(s, r.samples, cols, false);
-    uint64_t enc = built;
+    uint64_t enc = built + r.encode_scratch;
     const uint64_t label = label_bytes(r.label_length);
     if (r.tabular)  // the columns as read, and their labels
         enc += cols * (uint64_t(r.samples) * 4 + kColumnVectorOverhead + label);

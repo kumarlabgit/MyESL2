@@ -177,7 +177,9 @@ inline void enforce(const fs::path& output_dir, const Manifest& now,
         // auto chose differently: say why, and how to keep the stored storage.
         auto st = stored.find("encoded.matrix_storage");
         auto nw = now.find("encoded.matrix_storage");
-        if (st != stored.end() && nw != now.end() && st->second != nw->second)
+        auto rq = now.find("identity.matrix_storage");
+        if (st != stored.end() && nw != now.end() && st->second != nw->second
+            && rq != now.end() && rq->second == "auto")
             msg += "--matrix-storage auto chose " + nw->second + " here and " + st->second
                  + " in the stored run: it picks from the estimated peak memory, which also "
                    "depends on --max-mem and --threads. Pass --matrix-storage " + st->second

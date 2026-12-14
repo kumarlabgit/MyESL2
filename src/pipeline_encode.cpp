@@ -347,9 +347,7 @@ EncodeResult encode(const EncodeOptions& opts)
                     int idx;
                     {
                         std::lock_guard<std::mutex> lock(queue_mutex);
-                        // Stop early only when the overflow will abort the run;
-                        // with disable_mc every file is still encoded.
-                        if (work_queue.empty() || (mem_exceeded.load() && !opts.disable_mc)) break;
+                        if (work_queue.empty() || mem_exceeded.load()) break;
                         idx = work_queue.front();
                         work_queue.pop();
                     }
@@ -386,15 +384,15 @@ EncodeResult encode(const EncodeOptions& opts)
                                       << pnf_paths[idx].filename().string()
                                       << " -> " << F << " features\n";
                             check_milestone();
-                            if (opts.max_mem > 0 && !mem_exceeded.load()) {
+                            // The early abort; with disable_mc only the final
+                            // check, once the columns are counted, reports.
+                            if (opts.max_mem > 0 && !opts.disable_mc && !mem_exceeded.load()) {
                                 uint64_t est_cols = running_cols * static_cast<uint64_t>(total_files)
                                                     / static_cast<uint64_t>(done_count);
                                 std::string msg = projected_overflow(running_cols, est_cols);
                                 if (!msg.empty()) {
                                     mem_err_msg = std::move(msg);
                                     mem_exceeded = true;
-                                    if (opts.disable_mc)
-                                        std::cout << "[max_mem] warning: " << mem_err_msg << " (ignored)\n";
                                 }
                             }
                         }
@@ -798,6 +796,17 @@ EncodeResult encode(const EncodeOptions& opts)
             pff_paths.push_back(pff_path);
         }
         int total_encode = static_cast<int>(pff_paths.size());
+        {
+            // Each worker reads a whole alignment at a time; long alignments
+            // make that rival the matrix.
+            std::vector<uint64_t> pff_bytes;
+            for (auto& p : pff_paths) {
+                std::error_code ec;
+                const auto sz = fs::file_size(p, ec);
+                if (!ec) pff_bytes.push_back(sz);
+            }
+            mem_run.encode_scratch = memory_model::largest_sum(std::move(pff_bytes), std::max(1u, num_threads));
+        }
 
         std::cout << "\n--- Phase 2: Encoding (two-pass) ---\n";
         std::cout << "  Alignments to encode: " << total_encode << "\n";
@@ -837,9 +846,7 @@ EncodeResult encode(const EncodeOptions& opts)
                     int idx;
                     {
                         std::lock_guard<std::mutex> lock(queue_mutex);
-                        // Stop early only when the overflow will abort the run;
-                        // with disable_mc every file is still encoded.
-                        if (work_queue.empty() || (mem_exceeded.load() && !opts.disable_mc)) break;
+                        if (work_queue.empty() || mem_exceeded.load()) break;
                         idx = work_queue.front();
                         work_queue.pop();
                     }
@@ -859,15 +866,15 @@ EncodeResult encode(const EncodeOptions& opts)
                                       << pff_paths[idx].filename().string()
                                       << " -> " << metas[idx].num_cols << " columns\n";
                             check_milestone();
-                            if (opts.max_mem > 0 && !mem_exceeded.load()) {
+                            // The early abort; with disable_mc only the final
+                            // check, once the columns are counted, reports.
+                            if (opts.max_mem > 0 && !opts.disable_mc && !mem_exceeded.load()) {
                                 uint64_t est_cols = running_cols * static_cast<uint64_t>(total_encode)
                                                     / static_cast<uint64_t>(done_count);
                                 std::string msg = projected_overflow(running_cols, est_cols);
                                 if (!msg.empty()) {
                                     mem_err_msg = std::move(msg);
                                     mem_exceeded = true;
-                                    if (opts.disable_mc)
-                                        std::cout << "[max_mem] warning: " << mem_err_msg << " (ignored)\n";
                                 }
                             }
                         }

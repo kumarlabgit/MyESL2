@@ -122,9 +122,10 @@ static fs::path generate_expanded_map(const fs::path& output_dir, const arma::ma
             map_lines.push_back(line);
     }
 
-    // Write expanded.map with Group column
+    // Write expanded.map with Group column, atomically: a partial file that
+    // still has the header would be reused as complete.
     {
-        std::ofstream ef(exp_path);
+        pipeline_utils::AtomicOut ef(exp_path);
         ef << "Position\tLabel\tGroup\n";
         for (size_t j = 0; j < field.n_cols; ++j) {
             int phys = static_cast<int>(field(j)) - 1;
@@ -198,6 +199,26 @@ std::pair<std::string, unsigned long long> pss_pos_key(const std::string& token)
         pos = pos * 10ULL + static_cast<unsigned long long>(c - '0');
     }
     return {head, pos};
+}
+
+// PSS entries ("stem\tpos" -> score) ordered by stem, then by position via
+// pss_pos_key. Sorted through pointers into the map: copying the entries would
+// hold every key twice, per grid worker, which on dense fits with long VCF
+// labels came to tens of MB per model.
+std::vector<const std::pair<const std::string, double>*>
+sorted_pss(const std::map<std::string, double>& pss)
+{
+    std::vector<const std::pair<const std::string, double>*> entries;
+    entries.reserve(pss.size());
+    for (const auto& e : pss) entries.push_back(&e);
+    std::sort(entries.begin(), entries.end(), [](const auto* a, const auto* b) {
+        auto ta = a->first.find('\t'), tb = b->first.find('\t');
+        std::string sa = a->first.substr(0, ta), sb = b->first.substr(0, tb);
+        if (sa != sb) return sa < sb;
+        return pss_pos_key(a->first.substr(ta + 1))
+             < pss_pos_key(b->first.substr(tb + 1));
+    });
+    return entries;
 }
 
 } // anonymous namespace
@@ -638,18 +659,11 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
 
         // Write pss.txt (FASTA only): gene_pos\tsum(|w|)
         if (!is_numeric_mode && !pss.empty()) {
-            std::vector<std::pair<std::string, double>> pss_entries(pss.begin(), pss.end());
-            std::sort(pss_entries.begin(), pss_entries.end(),
-                [](const auto& a, const auto& b) {
-                    auto ta = a.first.find('\t'), tb = b.first.find('\t');
-                    std::string sa = a.first.substr(0, ta), sb = b.first.substr(0, tb);
-                    if (sa != sb) return sa < sb;
-                    return pss_pos_key(a.first.substr(ta + 1))
-                         < pss_pos_key(b.first.substr(tb + 1));
-                });
+            const auto pss_entries = sorted_pss(pss);
             pipeline_utils::AtomicOut pf(lam_dir / "pss.txt");
             pf << std::fixed << std::setprecision(15);
-            for (auto& [key, v] : pss_entries) {
+            for (const auto* e : pss_entries) {
+                const auto& [key, v] = *e;
                 auto tp = key.find('\t');
                 pf << key.substr(0, tp) << '_' << key.substr(tp + 1) << '\t' << v << '\n';
             }
@@ -769,18 +783,11 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
 
         // Write pss.txt (flat, backward compat)
         if (!is_numeric_mode && !pss.empty()) {
-            std::vector<std::pair<std::string, double>> pss_entries(pss.begin(), pss.end());
-            std::sort(pss_entries.begin(), pss_entries.end(),
-                [](const auto& a, const auto& b) {
-                    auto ta = a.first.find('\t'), tb = b.first.find('\t');
-                    std::string sa = a.first.substr(0, ta), sb = b.first.substr(0, tb);
-                    if (sa != sb) return sa < sb;
-                    return pss_pos_key(a.first.substr(ta + 1))
-                         < pss_pos_key(b.first.substr(tb + 1));
-                });
+            const auto pss_entries = sorted_pss(pss);
             pipeline_utils::AtomicOut pf(lam_dir / "pss.txt");
             pf << std::fixed << std::setprecision(15);
-            for (auto& [key, v] : pss_entries) {
+            for (const auto* e : pss_entries) {
+                const auto& [key, v] = *e;
                 auto tp = key.find('\t');
                 pf << key.substr(0, tp) << '_' << key.substr(tp + 1) << '\t' << v << '\n';
             }
@@ -1126,6 +1133,9 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
                 int gene_count = (method == "ol_sg_lasso_logisticr" || method == "ol_sg_lasso_leastr")
                     ? compute_sig_scores_grouped(lam_dir / "weights_grouped.txt", lam_dir, out, idx)
                     : compute_sig_scores(lam_dir / "weights.txt", lam_dir, out, idx);
+                // The score tables are freed by now; return their pages, which this
+                // worker's malloc arena would otherwise keep for the rest of the grid.
+                pipeline_utils::release_freed_heap();
                 out << "  [" << idx << "] Non-zero gene count: " << gene_count << "\n";
                 std::cout << out.str();
 
@@ -1373,6 +1383,9 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
                     int gene_count = (method == "ol_sg_lasso_logisticr" || method == "ol_sg_lasso_leastr")
                         ? compute_sig_scores_grouped(lam_dir / "weights_grouped.txt", lam_dir, out, (int)idx)
                         : compute_sig_scores(wpath, lam_dir, out, (int)idx);
+                    // The score tables are freed by now; return their pages, which this
+                    // worker's malloc arena would otherwise keep for the rest of the grid.
+                    pipeline_utils::release_freed_heap();
                     out << "  [" << idx << "] Non-zero gene count: " << gene_count << "\n";
 
                     per_idx_weights[idx] = wpath;

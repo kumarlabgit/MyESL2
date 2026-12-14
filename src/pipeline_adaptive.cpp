@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <cmath>
 #include <iostream>
+#include <thread>
 
 namespace pipeline {
 
@@ -188,6 +189,18 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
         for (auto& entry : ordered) stem_chars += entry.first.size();
         mem_run.label_length = stem_chars / static_cast<double>(ordered.size())
                              + (pre_cfg.datatype == "vcf" ? 16.0 : 8.0);
+    }
+    if (!mem_run.tabular) {
+        // Each FASTA encode worker reads a whole alignment at a time.
+        unsigned int workers = pre_cfg.num_threads;
+        if (workers == 0) workers = std::max(1u, std::thread::hardware_concurrency());
+        std::vector<uint64_t> pff_bytes;
+        for (auto& entry : ordered) {
+            std::error_code ec;
+            const auto sz = fs::file_size(pre_cfg.cache_dir / (entry.first + ".pff"), ec);
+            if (!ec) pff_bytes.push_back(sz);
+        }
+        mem_run.encode_scratch = memory_model::largest_sum(std::move(pff_bytes), workers);
     }
     const memory_model::Storage storage =
         (enc_opts.matrix_storage == "packed"
