@@ -190,8 +190,9 @@ With `--nfolds`, each fold is normalized separately: the statistics come from th
 | `--nfolds N` | K-fold cross-validation (N ≥ 2). Folds are assigned per distinct sample, so copies created by `--class-bal up` always share a fold |
 | `--cv-seed N` | With `--nfolds`: shuffle samples with `std::mt19937(N)` before assigning folds round-robin (default `-1`: unshuffled, in response-file order). The shuffle is not stratified, and the same seed is not guaranteed to produce the same folds on a different platform — use `--cv-assignments` when folds must be reproducible across machines |
 | `--cv-assignments <file>` | With `--nfolds`: read fold assignments from a TSV of sample name and fold. A header naming `SequenceID` and `Fold` columns is detected automatically; otherwise the file is read as two columns. A previous run's `lambda_N/cv_predictions.txt` can be passed directly to reuse its folds. Every sample must be listed, folds must lie in `0`…`N-1`, and the file overrides `--cv-seed` |
-| `--precision fp32\|fp64` | Solver precision (default: `fp32`); `fp64` doubles memory but may improve numerical stability |
-| `--max-mem <bytes>` | Abort if estimated feature matrix exceeds this size (default: 8 GB) |
+| `--precision fp32\|fp64` | Solver precision (default: `fp32`); `fp64` doubles the memory of a dense matrix and of the solver's working vectors, but may improve numerical stability |
+| `--max-mem <bytes>` | Abort if the estimated peak memory exceeds this (default: 8 GB). Also decides `--matrix-storage auto` |
+| `--matrix-storage auto\|dense\|packed` | How the feature matrix is held in memory (default: `auto`). See [Feature matrix storage](#feature-matrix-storage) |
 | `--adaptive-sparsification` | On `max-mem` exceeded, automatically split encoding into smaller chunks |
 | `--param <key>=<value>` | Pass option to the regression solver (see below) |
 
@@ -228,6 +229,16 @@ Each group's regularization is multiplied by a per-group weight derived from `--
 | `--initial-gp-value X` | Start of penalty sweep (used by `linear`; default: 1) |
 | `--final-gp-value X` | End of penalty sweep (default: 1) |
 | `--gp-step X` | Penalty sweep step (default: 1) |
+
+#### Feature matrix storage
+
+The feature matrix is either **dense**, 4 bytes per cell (8 with `--precision fp64`), or **packed**, 2 bits per cell. A cell's 2-bit code is looked up in a table of up to four values and decoded as the solver reads it. Packing applies to FASTA input (cells are 0 or 1) and to VCF input with at most three distinct nonzero genotype values: diploid and triploid data in any `--het-mode`. Numeric input is always dense.
+
+With the default `--matrix-storage auto`, a run is dense when its estimated peak memory fits `--max-mem`, and packed otherwise. Only if neither fits does the run stop with `max_mem_exceeded`, or start `--adaptive-sparsification` when that is given; its chunks are then sized for packed storage, so far fewer genes are dropped. Encode prints the estimate and the storage it chose (`Peak memory: … (packed matrix …)`, `Feature matrix storage: …`).
+
+On 97 samples × 2.47 million columns (2,000 DrPhylo genes, 8 threads), packed storage cut peak memory from 1.51 to 0.68 GiB and ran faster (1:55 vs 2:40), because the dense products are limited by memory bandwidth. On small matrices that fit in cache, packed products are 2–4× slower; `auto` keeps such runs dense.
+
+Packed and dense matrices hold exactly the same values, so `--write-features` output is identical, but their products round differently in the last bits. Most models are byte-identical or nearly so. Fits that are sensitive to rounding can differ as much as a dense run does when `OPENBLAS_NUM_THREADS` changes; with `--precision fp64` the two agree to about 1e-10. A resumed run must use the storage of the run it resumes: `--resume` refuses a different `--matrix-storage`, or a different result of `auto`, unless `--resume-force` is given.
 
 #### Output structure
 
@@ -379,7 +390,7 @@ myesl2 drphylo <list.txt> <output_dir> --tree <tree.nwk> [options]
 | `--gene-limit N` | Maximum genes displayed in aggregated eval.svg (default: 20) |
 | `--species-limit N` | Maximum species displayed in aggregated eval.svg (default: 20) |
 
-All `--lambda`, `--lambda-grid`, `--lambda-file`, `--use-logspace`, `--param`, `--cache-dir`, `--threads`, group-penalty flags (`--group-penalty-type`, `--initial-gp-value`, `--final-gp-value`, `--gp-step`), encoding options (`--auto-bit-ct`, `--drop-major-allele`, `--minor-column`, `--tiered-minor-col`, `--max-mem`), and `--feature-normalize` from `train` are also accepted. Lambda values must be in `(0,1)`.
+All `--lambda`, `--lambda-grid`, `--lambda-file`, `--use-logspace`, `--param`, `--cache-dir`, `--threads`, group-penalty flags (`--group-penalty-type`, `--initial-gp-value`, `--final-gp-value`, `--gp-step`), encoding options (`--auto-bit-ct`, `--drop-major-allele`, `--minor-column`, `--tiered-minor-col`, `--max-mem`, `--matrix-storage`), and `--feature-normalize` from `train` are also accepted. Lambda values must be in `(0,1)`.
 
 **Outputs:**
 
@@ -406,7 +417,7 @@ myesl2 aim <list.txt> <hypothesis.txt> <output_dir> [options]
 | `--aim-max-ft N` | Maximum features to accumulate in dropout list (default: 1000) |
 | `--aim-window N` | Top-N features considered per iteration for dropout (default: 100) |
 
-All `train` options are accepted, including `--use-logspace`, `--feature-normalize` (numeric input only), and the group-penalty flags (`--group-penalty-type`, `--initial-gp-value`, `--final-gp-value`, `--gp-step`). Lambda values must be in `(0,1)`. Defaults applied if not specified:
+All `train` options are accepted, including `--use-logspace`, `--matrix-storage`, `--feature-normalize` (numeric input only), and the group-penalty flags (`--group-penalty-type`, `--initial-gp-value`, `--final-gp-value`, `--gp-step`). Lambda values must be in `(0,1)`. Defaults applied if not specified:
 - Method: `sg_lasso_logisticr`
 - Lambdas: `--lambda-grid 0.1,0.9,0.1 0.0001,0.0002,0.0001`
 

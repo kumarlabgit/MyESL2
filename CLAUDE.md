@@ -172,6 +172,32 @@ The `ol_sg_lasso_logisticr` / `ol_sg_lasso_leastr` solvers return an F-length pa
 
 Per-gene significance reporting (`gene_gss`) is `sum_j |beta_j|` over expanded copies in both PSC and train — same value in both paths.
 
+### Feature matrix storage (train / drphylo / aim)
+
+The solvers read the feature matrix only through `fm::FeatureMatrix::multiply` (A·x and Aᵀ·r), declared in `include/feature_matrix.hpp`. Keep it that way: everything else reads cells through `value()` / `column()`, including CV held-out predictions, `--write-features` and the normalization fit (`fm::fit_normalization`). CV folds and class balancing use `subset_rows()`.
+
+- **`DenseMatrix<float|double>`** makes the same `cblas_?gemv` call the solvers made before, so dense output is byte-identical to earlier versions. Encode builds, normalizes and balances in float. An fp64 run then converts once, at the end of encode (`fm::in_precision`), not per solver call.
+- **`PackedMatrix`** (`include/packed_matrix.hpp`, `src/packed_matrix.cpp`) stores 2-bit codes, 4 rows per byte, column by column, with a matrix-wide table of up to four values (`values[0] = 0`).
+  - Normalization is stored as parameters and applied through `feature_normalize::value` in a per-column lookup, so every decoded cell is bit-identical to the dense cell.
+  - Products decode 256-column tiles into a `thread_local` scratch and call gemv. Aᵀ·r matches dense bit for bit; A·x can differ in the last bits once a matrix has more than one tile.
+- **Encode:**
+  - FASTA pass 2 writes through `encoder::CellSink`, dense or packed. Columns never share a byte, so concurrent genes need no locking.
+  - VCF packs from its read columns when `fm::packed_value_table` fits every genotype value.
+  - Numeric is always dense.
+- **`--matrix-storage auto|dense|packed`.** `auto` (the default) stores dense when the run fits `--max-mem`, else packed. The decision comes from `include/memory_model.hpp`, which encode and adaptive sparsification share. Its estimate is the larger of two peaks:
+  - the encode peak: the matrix being built, numeric/VCF columns until assembly, the class-balanced copy and the fp64 conversion;
+  - the train peak: the matrix, the label map, per-thread solver vectors by method (`coef_vectors`), the packed decode tile and a CV fold's matrix.
+
+  When you change solver working vectors or encode buffers, update the model and its calibration comment.
+- **Resume:** `identity.matrix_storage` records the request and is checked before encode. `encoded.matrix_storage` records what `auto` resolved to; it belongs to the `encoded.*` key class, which is checked only after encode. Manifests without the keys count as dense.
+- **Verifying a change:**
+  - Dense output must stay byte-identical.
+  - Packed `--write-features` must equal dense.
+  - fp64 packed weights match dense to about 1e-16.
+  - fp32 packed can drift on rounding-sensitive fits about as much as dense does between `OPENBLAS_NUM_THREADS` settings.
+- **PSC** wraps its per-combo matrix with `fm::make_dense` and never packs.
+- **The overlap field** is a 0-based `regression::Field` (`std::vector<int32_t>`). It is loaded once per run by `regression::load_field` and shared by every solver call. The solver wrapper validates every index and group range.
+
 ## Code Architecture
 
 ### PFF (Parsed FASTA File) Format
