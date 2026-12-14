@@ -71,7 +71,14 @@ PackedMatrix::PackedMatrix(uint64_t rows, uint64_t cols, const std::array<float,
 
 void PackedMatrix::set(uint64_t i, uint64_t j, uint8_t code)
 {
-    assert(i < rows_ && j < cols_ && code < 4);
+    // Checked in every build, as the dense sink's Armadillo accessor is: an
+    // encoder whose two passes disagree on a column count must fail, not write
+    // past the codes.
+    if (i >= rows_ || j >= cols_ || code > 3)
+        throw std::out_of_range("PackedMatrix::set: cell (" + std::to_string(i) + ", "
+                                + std::to_string(j) + ") code " + std::to_string(code)
+                                + " outside " + std::to_string(rows_) + " x "
+                                + std::to_string(cols_));
     uint8_t& b = codes_[j * stride_ + (i >> 2)];
     const unsigned shift = 2 * static_cast<unsigned>(i & 3);
     b = static_cast<uint8_t>((b & ~(3u << shift)) | (static_cast<unsigned>(code) << shift));

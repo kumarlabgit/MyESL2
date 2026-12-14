@@ -62,12 +62,14 @@ inline bool is_layout_key(const std::string& k) { return k.rfind("layout.", 0) =
 inline bool is_info_key  (const std::string& k) { return k.rfind("info.",   0) == 0; }
 inline bool is_encoded_key(const std::string& k) { return k.rfind("encoded.", 0) == 0; }
 
-/// The value a key implicitly had in manifests written before it existed, or
-/// nullptr if an older manifest's lack of it should count as a change.
-inline const char* implicit_value(const std::string& k)
+/// Whether `v` is a value a key implicitly had in manifests written before it
+/// existed. Every run before --matrix-storage stored its matrix dense, which
+/// is what "auto" and "dense" request.
+inline bool implicit_value(const std::string& k, const std::string& v)
 {
-    if (k == "encoded.matrix_storage") return "dense";
-    return nullptr;
+    if (k == "encoded.matrix_storage")  return v == "dense";
+    if (k == "identity.matrix_storage") return v == "auto" || v == "dense";
+    return false;
 }
 
 using Manifest = std::map<std::string, std::string>;
@@ -125,11 +127,8 @@ inline Diff compare(const Manifest& stored, const Manifest& now, bool include_la
         if (it == now.end())      note(k, v, "");
         else if (it->second != v) note(k, v, it->second);
     }
-    for (const auto& [k, v] : now) {
-        if (stored.count(k)) continue;
-        const char* implicit = implicit_value(k);
-        if (!implicit || v != implicit) note(k, "", v);
-    }
+    for (const auto& [k, v] : now)
+        if (!stored.count(k) && !implicit_value(k, v)) note(k, "", v);
     return d;
 }
 
@@ -222,6 +221,11 @@ inline Manifest build(const pipeline::PreprocessOptions& pre,
     m["identity.tiered_minor_col"]  = yn(enc.tiered_minor_col);
     m["identity.auto_bit_ct"]       = num(enc.auto_bit_ct);
     m["identity.feature_normalize"] = enc.feature_normalize;
+    // The storage asked for. Checked before encode, so a run that reuses
+    // finished clades or iterations without encoding still refuses a changed
+    // request; what "auto" resolved to is checked after encode
+    // (encoded.matrix_storage).
+    m["identity.matrix_storage"]    = enc.matrix_storage;
     // Up to 0.2.84 the transform was fitted on every sample, whatever --nfolds and
     // --class-bal up/down did with them, so such a run's models are on a different
     // scale from any trained now. Its manifest lacks this key, which refuses the

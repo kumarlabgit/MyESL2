@@ -106,11 +106,16 @@ Field load_field(const std::string& csv_path)
             while (b > a && blank(line[b - 1])) --b;
             if (a == b) fail(line_no, "empty entry");
             const std::string tok = line.substr(a, b - a);
+            const std::string shown = tok.size() > 24 ? tok.substr(0, 24) + "..." : tok;
             char* next = nullptr;
             const double v = std::strtod(tok.c_str(), &next);
             if (next != tok.c_str() + tok.size())
-                fail(line_no, "'" + (tok.size() > 24 ? tok.substr(0, 24) + "..." : tok)
-                              + "' is not a number");
+                fail(line_no, "'" + shown + "' is not a number");
+            // Range-checked before the cast, which is undefined for NaN and for
+            // values int32 cannot hold. Column ranges are checked against the
+            // matrix by the solver wrapper.
+            if (!(v >= 1.0 && v < 2147483648.0))
+                fail(line_no, "'" + shown + "' is not a column number (1 or more)");
             field.push_back(static_cast<int32_t>(v) - 1);
             if (comma == line.size()) break;
             start = comma + 1;
