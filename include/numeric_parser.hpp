@@ -63,4 +63,17 @@ std::vector<std::vector<float>> read_pnf_data(
     const std::filesystem::path& pnf_path,
     const pnf::PNFMetadata& meta);
 
+/**
+ * @brief Read a .pnf file straight into per-feature columns over the caller's
+ *        samples, one file row at a time, so no whole-file buffer is held.
+ * @param rows  rows[i] is the file row (sequence index) of sample i, or -1 if
+ *              the file lacks it; such samples are 0 in every column.
+ * @return columns[feat_idx][sample_idx], equal to read_pnf_data()'s values.
+ * @throws std::runtime_error on I/O failure
+ */
+std::vector<std::vector<float>> read_pnf_columns(
+    const std::filesystem::path& pnf_path,
+    const pnf::PNFMetadata& meta,
+    const std::vector<int>& rows);
+
 } // namespace numeric

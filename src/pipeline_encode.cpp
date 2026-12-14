@@ -5,6 +5,7 @@
 #include "encoder.hpp"
 #include "feature_normalize.hpp"
 #include "packed_matrix.hpp"
+#include "memory_model.hpp"
 #include "input_detection.hpp"
 #include "numeric_parser.hpp"
 #include "fasta_parser.hpp"
@@ -196,9 +197,10 @@ EncodeResult encode(const EncodeOptions& opts)
 
     uint64_t total_cols = 0;
     int n_aligned = 0, failed_count = 0;
-    // The encoded matrix, dense or packed, in float until step 10.
+    // The encoded matrix, dense or packed, in float until step 10. The storage
+    // is settled once the column count is known.
     std::unique_ptr<fm::FeatureMatrix> matrix;
-    const bool want_packed = (opts.matrix_storage == "packed");
+    bool want_packed = false;
     arma::mat alg_table;
     std::vector<std::string> all_missing;
     std::vector<std::string> all_stems_ordered;
@@ -217,35 +219,53 @@ EncodeResult encode(const EncodeOptions& opts)
         return oss.str();
     };
 
-    size_t elem_size = (opts.precision == regression::Precision::FP64) ? 8 : 4;
-
-    // Peak memory estimate: feature matrix + per-thread solver vectors +
-    // label_to_col map (unordered_map in pipeline_train) + baseline.
-    //
-    // Per solver thread at peak:
-    //   8 coef-length vectors: 6 FISTA working + 1 x_row_ret (thread_local)
-    //                          + 1 parameters (SGLassoFP32 member)
-    //   10 sample-length vectors
-    //
-    // label_to_col: ~160 bytes per feature column (node + heap string + bucket).
-    // Baseline: ~30 MB (executable, libs, stacks, pass-2 arena retention).
-    unsigned int solver_threads = std::min(num_threads, static_cast<unsigned int>(opts.lambda_count));
-    if (solver_threads == 0) solver_threads = 1;
-    auto solver_per_thread = [&](uint64_t cols, uint32_t samples) -> uint64_t {
-        uint64_t n_coeff = is_overlapping
-            ? ((opts.precision == regression::Precision::FP64) ? 132 : 72)
-            : 8 * elem_size;
-        return uint64_t(10) * samples * elem_size + cols * n_coeff;
+    // Peak memory, from the shared model (memory_model.hpp).
+    memory_model::Run mem_run;
+    mem_run.samples     = N;
+    mem_run.solver_rows = balanced_rows.empty() ? N : static_cast<uint32_t>(balanced_rows.size());
+    mem_run.balanced    = !balanced_rows.empty();
+    mem_run.fp64        = (opts.precision == regression::Precision::FP64);
+    mem_run.tabular     = (pre.datatype == "numeric" || pre.datatype == "vcf");
+    mem_run.solver_threads = std::max(1u, std::min(num_threads, static_cast<unsigned int>(opts.lambda_count)));
+    mem_run.nfolds      = opts.nfolds;
+    {
+        // The overlap methods hold each column once per group containing it;
+        // estimated from the list as file references per file.
+        size_t refs = 0;
+        for (auto& g : groups) refs += g.size();
+        const double expansion = all_fasta_paths.empty() ? 1.0
+            : static_cast<double>(refs) / static_cast<double>(all_fasta_paths.size());
+        mem_run.coef_vectors = memory_model::coef_vectors(opts.method, expansion);
+    }
+    // FASTA can always be packed and numeric never; VCF can if its genotype
+    // values fit a table, assumed until they are read.
+    bool packable = (pre.datatype != "numeric");
+    auto plan = [&](uint64_t cols, uint64_t budget) {
+        return memory_model::choose(opts.matrix_storage, packable, cols, mem_run, budget);
     };
-    constexpr uint64_t label_to_col_per_entry = 160;
-    constexpr uint64_t baseline_bytes = uint64_t(30) << 20; // 30 MB
-    auto matrix_bytes = [&](uint64_t cols, uint32_t samples) -> uint64_t {
-        return want_packed ? fm::PackedMatrix::bytes_for(samples, cols)
-                           : cols * samples * elem_size;
+    auto describe = [&](const memory_model::Choice& c, uint64_t cols) {
+        return fmt_bytes(c.est.peak()) + " (" + memory_model::name(c.storage) + " matrix "
+             + fmt_bytes(c.est.matrix) + ", M=" + std::to_string(mem_run.solver_rows)
+             + ", N=" + std::to_string(cols) + ")";
     };
-    auto estimate_peak_mem = [&](uint64_t cols, uint32_t samples) -> uint64_t {
-        return matrix_bytes(cols, samples) + solver_per_thread(cols, samples) * solver_threads
-             + cols * label_to_col_per_entry + baseline_bytes;
+    // Raised before the matrix is built when the run cannot fit max_mem in any
+    // storage it may use; with disable_mc it is only reported.
+    auto check_fit = [&](const memory_model::Choice& c, uint64_t cols) {
+        if (c.fits) return;
+        const std::string msg = "max_mem_exceeded: estimated peak memory " + describe(c, cols)
+                              + " exceeds max_mem (" + fmt_bytes(opts.max_mem) + ")";
+        if (!opts.disable_mc) throw std::runtime_error(msg);
+        std::cout << "[max_mem] warning: " << msg << " (ignored)\n";
+    };
+    // The in-progress check while columns are counted: projected from the
+    // files done so far, and only once the columns seen already use 80%.
+    auto projected_overflow = [&](uint64_t running, uint64_t projected) -> std::string {
+        if (opts.max_mem == 0) return "";
+        if (plan(running, static_cast<uint64_t>(static_cast<double>(opts.max_mem) * 0.8)).fits) return "";
+        auto c = plan(projected, opts.max_mem);
+        if (c.fits) return "";
+        return "max_mem_exceeded: estimated peak memory " + describe(c, projected)
+             + " exceeds max_mem (" + fmt_bytes(opts.max_mem) + ")";
     };
 
     if (pre.datatype == "numeric" || pre.datatype == "vcf") {
@@ -302,13 +322,10 @@ EncodeResult encode(const EncodeOptions& opts)
                            done_count * 10 >= next_pct * total_files) {
                         uint64_t est_cols = running_cols * static_cast<uint64_t>(total_files)
                                             / static_cast<uint64_t>(done_count);
-                        uint64_t est_matrix = matrix_bytes(est_cols, N);
-                        uint64_t est_bytes  = estimate_peak_mem(est_cols, N);
-                        if (next_pct == 1) first_estimate = est_bytes;
+                        auto est = plan(est_cols, opts.max_mem);
+                        if (next_pct == 1) first_estimate = est.est.peak();
                         std::cout << "  [" << (next_pct * 10) << "%] Estimated peak memory: "
-                                  << fmt_bytes(est_bytes)
-                                  << " (matrix " << fmt_bytes(est_matrix)
-                                  << ", M=" << N << ", N=" << est_cols << ")\n";
+                                  << describe(est, est_cols) << "\n";
                         ++next_pct;
                     }
                 };
@@ -324,7 +341,6 @@ EncodeResult encode(const EncodeOptions& opts)
                     nr.stem = pnf_paths[idx].stem().string();
                     try {
                         auto meta = numeric::read_pnf_metadata(pnf_paths[idx]);
-                        auto data = numeric::read_pnf_data(pnf_paths[idx], meta);
                         nr.feature_labels = meta.feature_labels;
 
                         std::unordered_map<std::string, uint32_t> id_to_row;
@@ -341,11 +357,7 @@ EncodeResult encode(const EncodeOptions& opts)
                         }
 
                         uint32_t F = meta.num_features;
-                        nr.columns.resize(F, std::vector<float>(N, 0.0f));
-                        for (uint32_t j = 0; j < F; ++j)
-                            for (uint32_t i = 0; i < N; ++i)
-                                if (seq_mapping[i] >= 0)
-                                    nr.columns[j][i] = data[static_cast<uint32_t>(seq_mapping[i])][j];
+                        nr.columns = numeric::read_pnf_columns(pnf_paths[idx], meta, seq_mapping);
 
                         {
                             std::lock_guard<std::mutex> lock(print_mutex);
@@ -356,19 +368,14 @@ EncodeResult encode(const EncodeOptions& opts)
                                       << " -> " << F << " features\n";
                             check_milestone();
                             if (opts.max_mem > 0 && !mem_exceeded.load()) {
-                                uint64_t cur_peak = estimate_peak_mem(running_cols, N);
-                                if (static_cast<double>(cur_peak) > static_cast<double>(opts.max_mem) * 0.8) {
-                                    uint64_t est_cols = running_cols * static_cast<uint64_t>(total_files)
-                                                        / static_cast<uint64_t>(done_count);
-                                    uint64_t est_peak = estimate_peak_mem(est_cols, N);
-                                    if (est_peak > opts.max_mem) {
-                                        mem_err_msg = "max_mem_exceeded: estimated peak memory "
-                                            + fmt_bytes(est_peak) + " exceeds max_mem ("
-                                            + fmt_bytes(opts.max_mem) + ")";
-                                        mem_exceeded = true;
-                                        if (opts.disable_mc)
-                                            std::cout << "[max_mem] warning: " << mem_err_msg << " (ignored)\n";
-                                    }
+                                uint64_t est_cols = running_cols * static_cast<uint64_t>(total_files)
+                                                    / static_cast<uint64_t>(done_count);
+                                std::string msg = projected_overflow(running_cols, est_cols);
+                                if (!msg.empty()) {
+                                    mem_err_msg = std::move(msg);
+                                    mem_exceeded = true;
+                                    if (opts.disable_mc)
+                                        std::cout << "[max_mem] warning: " << mem_err_msg << " (ignored)\n";
                                 }
                             }
                         }
@@ -491,26 +498,11 @@ EncodeResult encode(const EncodeOptions& opts)
             total_cols += nr.columns.size();
             ++n_aligned;
         }
-        {
-            uint64_t actual_matrix = matrix_bytes(total_cols, N);
-            uint64_t actual_peak  = estimate_peak_mem(total_cols, N);
-            std::cout << "  Peak memory: " << fmt_bytes(actual_peak)
-                      << " (matrix " << fmt_bytes(actual_matrix)
-                      << ", M=" << N << ", N=" << total_cols << ")";
-            if (first_estimate > 0)
-                std::cout << " [estimated " << fmt_bytes(first_estimate) << " at 10%]";
-            std::cout << "\n";
-        }
-
-        // Save column counts before freeing intermediate storage
-        std::vector<size_t> num_col_counts(num_results.size(), 0);
-        for (size_t ri = 0; ri < num_results.size(); ++ri)
-            if (!num_results[ri].failed) num_col_counts[ri] = num_results[ri].columns.size();
-
-        if (want_packed) {
-            // Packing needs every genotype value in one table of at most four,
-            // 0 included: 0, 0.5 and 1 for diploid dosage, 0 and 1 for the other
-            // het modes, thirds for triploid dosage.
+        // Packing needs every genotype value in one table of at most four, 0
+        // included: 0, 0.5 and 1 for diploid dosage, 0 and 1 for the other het
+        // modes, thirds for triploid dosage.
+        std::optional<std::array<float, 4>> vcf_table;
+        if (is_vcf && opts.matrix_storage != "dense") {
             auto collect_values = [&]() {
                 std::vector<float> distinct{0.0f};
                 for (auto& nr : num_results) {
@@ -524,13 +516,37 @@ EncodeResult encode(const EncodeOptions& opts)
                 }
                 return distinct;
             };
-            auto table = fm::packed_value_table(collect_values());
-            if (!table)
+            vcf_table = fm::packed_value_table(collect_values());
+            if (!vcf_table && opts.matrix_storage == "packed")
                 throw std::runtime_error(
                     "--matrix-storage packed: the VCF genotypes take more than three nonzero "
                     "values (diploid dosage takes two, 0.5 and 1), and two bits hold at most "
                     "three plus 0. Use --matrix-storage dense.");
-            auto packed = std::make_unique<fm::PackedMatrix>(N, total_cols, *table);
+        }
+        packable = vcf_table.has_value();
+        {
+            auto choice = plan(total_cols, opts.max_mem);
+            want_packed = (choice.storage == memory_model::Storage::Packed);
+            std::cout << "  Peak memory: " << describe(choice, total_cols);
+            if (first_estimate > 0)
+                std::cout << " [estimated " << fmt_bytes(first_estimate) << " at 10%]";
+            std::cout << "\n";
+            check_fit(choice, total_cols);
+        }
+
+        // Save column counts before freeing intermediate storage
+        std::vector<size_t> num_col_counts(num_results.size(), 0);
+        for (size_t ri = 0; ri < num_results.size(); ++ri)
+            if (!num_results[ri].failed) num_col_counts[ri] = num_results[ri].columns.size();
+
+        // Return pages freed while reading and filtering, so the matrix does not
+        // land on top of memory glibc is still holding (as in the FASTA branch).
+        pipeline_utils::release_freed_heap();
+        pipeline_utils::log_rss("before matrix assembly");
+
+        if (want_packed) {
+            const std::array<float, 4>& table = *vcf_table;
+            auto packed = std::make_unique<fm::PackedMatrix>(N, total_cols, table);
             uint64_t col_offset = 0;
             for (size_t ri = 0; ri < num_results.size(); ++ri) {
                 auto& nr = num_results[ri];
@@ -538,7 +554,7 @@ EncodeResult encode(const EncodeOptions& opts)
                 size_t ncols = num_col_counts[ri];
                 for (size_t j = 0; j < ncols; ++j)
                     for (uint32_t si = 0; si < N; ++si) {
-                        const int code = fm::packed_code(*table, nr.columns[j][si]);
+                        const int code = fm::packed_code(table, nr.columns[j][si]);
                         if (code > 0) packed->set(si, col_offset + j, static_cast<uint8_t>(code));
                     }
                 { decltype(nr.columns) tmp; tmp.swap(nr.columns); } // free after copy
@@ -560,6 +576,7 @@ EncodeResult encode(const EncodeOptions& opts)
             }
             matrix = std::make_unique<fm::DenseMatrix<float>>(std::move(features));
         }
+        pipeline_utils::log_rss("after matrix assembly");
 
         // Optional column-wise feature normalization. Fitted on the rows class
         // balancing will keep, so it describes the matrix the solver sees, but
@@ -780,13 +797,10 @@ EncodeResult encode(const EncodeOptions& opts)
                            done_count * 10 >= next_pct * total_encode) {
                         uint64_t est_cols = running_cols * static_cast<uint64_t>(total_encode)
                                             / static_cast<uint64_t>(done_count);
-                        uint64_t est_matrix = matrix_bytes(est_cols, N);
-                        uint64_t est_bytes  = estimate_peak_mem(est_cols, N);
-                        if (next_pct == 1) first_estimate = est_bytes;
+                        auto est = plan(est_cols, opts.max_mem);
+                        if (next_pct == 1) first_estimate = est.est.peak();
                         std::cout << "  [" << (next_pct * 10) << "%] Estimated peak memory: "
-                                  << fmt_bytes(est_bytes)
-                                  << " (matrix " << fmt_bytes(est_matrix)
-                                  << ", M=" << N << ", N=" << est_cols << ")\n";
+                                  << describe(est, est_cols) << "\n";
                         ++next_pct;
                     }
                 };
@@ -815,19 +829,14 @@ EncodeResult encode(const EncodeOptions& opts)
                                       << " -> " << metas[idx].num_cols << " columns\n";
                             check_milestone();
                             if (opts.max_mem > 0 && !mem_exceeded.load()) {
-                                uint64_t cur_peak = estimate_peak_mem(running_cols, N);
-                                if (static_cast<double>(cur_peak) > static_cast<double>(opts.max_mem) * 0.8) {
-                                    uint64_t est_cols = running_cols * static_cast<uint64_t>(total_encode)
-                                                        / static_cast<uint64_t>(done_count);
-                                    uint64_t est_peak = estimate_peak_mem(est_cols, N);
-                                    if (est_peak > opts.max_mem) {
-                                        mem_err_msg = "max_mem_exceeded: estimated peak memory "
-                                            + fmt_bytes(est_peak) + " exceeds max_mem ("
-                                            + fmt_bytes(opts.max_mem) + ")";
-                                        mem_exceeded = true;
-                                        if (opts.disable_mc)
-                                            std::cout << "[max_mem] warning: " << mem_err_msg << " (ignored)\n";
-                                    }
+                                uint64_t est_cols = running_cols * static_cast<uint64_t>(total_encode)
+                                                    / static_cast<uint64_t>(done_count);
+                                std::string msg = projected_overflow(running_cols, est_cols);
+                                if (!msg.empty()) {
+                                    mem_err_msg = std::move(msg);
+                                    mem_exceeded = true;
+                                    if (opts.disable_mc)
+                                        std::cout << "[max_mem] warning: " << mem_err_msg << " (ignored)\n";
                                 }
                             }
                         }
@@ -873,14 +882,13 @@ EncodeResult encode(const EncodeOptions& opts)
         }
 
         {
-            uint64_t actual_matrix = matrix_bytes(total_cols, N);
-            uint64_t actual_peak  = estimate_peak_mem(total_cols, N);
-            std::cout << "  Peak memory: " << fmt_bytes(actual_peak)
-                      << " (matrix " << fmt_bytes(actual_matrix)
-                      << ", M=" << N << ", N=" << total_cols << ")";
+            auto choice = plan(total_cols, opts.max_mem);
+            want_packed = (choice.storage == memory_model::Storage::Packed);
+            std::cout << "  Peak memory: " << describe(choice, total_cols);
             if (first_estimate > 0)
                 std::cout << " [estimated " << fmt_bytes(first_estimate) << " at 10%]";
             std::cout << "\n";
+            check_fit(choice, total_cols);
         }
 
         // Write combined.map and minor_alleles.txt BEFORE allocating features

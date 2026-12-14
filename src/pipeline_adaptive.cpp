@@ -4,6 +4,7 @@
 #include "pipeline_encode.hpp"
 #include "pipeline_train.hpp"
 #include "pipeline_utils.hpp"
+#include "memory_model.hpp"
 #include <fstream>
 #include <sstream>
 #include <algorithm>
@@ -145,30 +146,32 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
     // 3c. Chunk the list so each combo (two chunks) fits in max_mem
     //     including solver working-vector overhead.
     // ----------------------------------------------------------------
-    size_t elem_size = (enc_opts.precision == regression::Precision::FP64) ? 8 : 4;
-    unsigned int solver_threads = std::min(train_opts.threads,
-        static_cast<unsigned int>(enc_opts.lambda_count));
-    if (solver_threads == 0) solver_threads = 1;
-
-    // Per-column cost: matrix (N × elem) + solver vectors (8 per thread × elem)
-    //                  + label_to_col map (~160 bytes per feature entry).
-    //
-    // The 8 coef-length vectors per solver thread:
-    //   6 FISTA working vectors (freed after each Train() call)
-    //   1 x_row_ret: static thread_local, persists across lambda pairs
-    //   1 parameters: SGLassoFP32 member, alive during write/compute phase
-    //
-    // label_to_col: unordered_map<string, uint64_t> in pipeline_train.cpp maps
-    // every feature label to its column index. Measured ~134 bytes/entry; 160
-    // provides headroom for longer labels and glibc arena fragmentation.
-    constexpr uint64_t label_to_col_per_entry = 160;
-    uint64_t per_col = uint64_t(N) * elem_size
-                     + uint64_t(solver_threads) * 8 * elem_size
-                     + label_to_col_per_entry;
-    // Fixed overhead: 10 sample-length vectors per solver thread + baseline
-    // (executable, libs, stacks, pass-2 arena retention ≈ 30 MB).
-    constexpr uint64_t baseline_bytes = uint64_t(30) << 20; // 30 MB
-    uint64_t fixed = uint64_t(solver_threads) * 10 * N * elem_size + baseline_bytes;
+    // Costs from the shared model (memory_model.hpp), in the storage the
+    // chunks' encodes may fall back to: packed for FASTA unless dense was
+    // asked for, since encode picks it whenever dense does not fit; VCF only
+    // when packed was asked for, as whether its genotypes pack is not known
+    // until they are read.
+    memory_model::Run mem_run;
+    mem_run.samples     = N;
+    mem_run.solver_rows = N;
+    mem_run.fp64        = (enc_opts.precision == regression::Precision::FP64);
+    mem_run.tabular     = (pre_cfg.datatype == "numeric" || pre_cfg.datatype == "vcf");
+    mem_run.solver_threads = std::max(1u, std::min(train_opts.threads,
+        static_cast<unsigned int>(enc_opts.lambda_count)));
+    mem_run.coef_vectors = memory_model::coef_vectors(train_opts.method, 1.0);
+    mem_run.nfolds      = enc_opts.nfolds;
+    const memory_model::Storage storage =
+        (enc_opts.matrix_storage == "packed"
+         || (enc_opts.matrix_storage == "auto" && !mem_run.tabular))
+        ? memory_model::Storage::Packed : memory_model::Storage::Dense;
+    // The model is the larger of two linear costs (encode, train); bounding it
+    // by the larger fixed part plus the larger slope keeps chunks conservative.
+    constexpr uint64_t kSlopeCols = uint64_t(1) << 30;
+    const uint64_t fixed   = memory_model::estimate(storage, 0, mem_run).peak();
+    const uint64_t per_col = (memory_model::estimate(storage, kSlopeCols, mem_run).peak() - fixed
+                              + kSlopeCols - 1) / kSlopeCols;
+    std::cout << "[adaptive] sizing chunks for " << memory_model::name(storage)
+              << " storage: " << per_col << " bytes per column\n";
     // Each combo merges two chunks; peak = 2×chunk_cost + fixed ≤ max_mem
     uint64_t target = (enc_opts.max_mem > fixed)
         ? (enc_opts.max_mem - fixed) / 2
@@ -237,11 +240,14 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
             combo_pre.list_path = combo_list;
             pipeline::write_preprocess_config(combo_dir, combo_pre);
 
-            // Encode (no max_mem limit — combo is guaranteed to fit)
+            // Encode against max_mem so --matrix-storage auto picks dense
+            // when it fits, but never abort: the combo was sized to fit, and
+            // the encode's extrapolation can overshoot at the boundary.
             EncodeOptions enc_combo = enc_opts;
             enc_combo.output_dir = combo_dir;
-            enc_combo.max_mem    = 0;
+            enc_combo.disable_mc = true;
             enc_combo.normalize_per_fold = false;   // the exploration grid has no folds
+            enc_combo.nfolds = 0;
             auto enc_result = pipeline::encode(enc_combo);
 
             // Train with 3x3 exploration grid
@@ -326,11 +332,12 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
     final_pre.list_path = final_list;
     pipeline::write_preprocess_config(enc_opts.output_dir, final_pre);
 
-    // Disable max_mem for the final encode — the adaptive greedy selection
-    // already guaranteed the sublist fits.  The encode's linear extrapolation
-    // can slightly overestimate at the boundary and reject a valid sublist.
+    // Never abort the final encode — the adaptive greedy selection already
+    // guaranteed the sublist fits, and the encode's linear extrapolation can
+    // slightly overestimate at the boundary and reject a valid sublist. max_mem
+    // still guides --matrix-storage auto.
     EncodeOptions enc_final_opts = enc_opts;
-    enc_final_opts.max_mem = 0;
+    enc_final_opts.disable_mc = true;
     auto enc_final = pipeline::encode(enc_final_opts);
     pipeline::train(enc_final, train_opts);
 

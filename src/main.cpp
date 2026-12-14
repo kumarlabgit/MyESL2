@@ -205,7 +205,8 @@ void print_help_train(const char* prog_name) {
         "                                 training samples, never the ones it holds out.\n"
         "    --write-features <path>      write encoded feature matrix to file\n"
         "    --write-features-transposed <path>  write transposed feature matrix to file\n"
-        "    --max-mem <bytes>            abort if estimated feature matrix exceeds this size (default: 8589934592)\n"
+        "    --max-mem <bytes>            abort if the estimated peak memory exceeds this\n"
+        "                                 (default: 8589934592); also guides --matrix-storage auto\n"
         "      --param disable_mc=1       warn instead of aborting when max_mem is exceeded\n"
         "    --matrix-storage <mode>      how the feature matrix is held in memory:\n"
         "                                   dense  4 bytes per cell (8 with --precision fp64)\n"
@@ -213,8 +214,12 @@ void print_help_train(const char* prog_name) {
         "                                          reads it. FASTA input, and VCF input with\n"
         "                                          at most three nonzero genotype values (all\n"
         "                                          diploid and triploid data); not numeric.\n"
-        "                                          Results match dense to rounding.\n"
-        "                                   auto   dense (default)\n"
+        "                                          Same feature values as dense; products\n"
+        "                                          round differently, so models can differ\n"
+        "                                          from dense as much as they do between\n"
+        "                                          OPENBLAS_NUM_THREADS settings.\n"
+        "                                   auto   dense if the run fits --max-mem that way,\n"
+        "                                          else packed if the input can be (default)\n"
         "    --adaptive-sparsification    on max_mem_exceeded, run adaptive sparsification\n"
         "    --adaptive-lambda-grid <l1_spec> <l2_spec>\n"
         "                                 lambda grid for exploration combos (min,max,step each)\n"
@@ -792,6 +797,8 @@ int run_train(int argc, char* argv[]) {
     if (enc_opts.minor_column && enc_opts.tiered_minor_col)
         throw std::runtime_error("--minor-column and --tiered-minor-col are mutually exclusive");
     enc_opts.normalize_per_fold = train_opts.nfolds > 0;
+    enc_opts.method = train_opts.method;
+    enc_opts.nfolds = static_cast<uint32_t>(train_opts.nfolds);
     if (train_opts.cv_scores && train_opts.nfolds == 0)
         throw std::runtime_error("--cv-scores requires --nfolds (there are no fold models to score)");
     // Fold-selection flags do nothing without folds; refuse rather than silently
@@ -1233,6 +1240,8 @@ int run_drphylo(int argc, char* argv[]) {
     if (enc_opts_base.minor_column && enc_opts_base.tiered_minor_col)
         throw std::runtime_error("--minor-column and --tiered-minor-col are mutually exclusive");
     enc_opts_base.normalize_per_fold = train_opts_base.nfolds > 0;
+    enc_opts_base.method = train_opts_base.method;
+    enc_opts_base.nfolds = static_cast<uint32_t>(train_opts_base.nfolds);
     if (train_opts_base.cv_scores && train_opts_base.nfolds == 0)
         throw std::runtime_error("--cv-scores requires --nfolds (there are no fold models to score)");
     // Fold-selection flags do nothing without folds; refuse rather than silently
@@ -1505,6 +1514,8 @@ int run_aim(int argc, char* argv[]) {
     if (enc_opts_base.minor_column && enc_opts_base.tiered_minor_col)
         throw std::runtime_error("--minor-column and --tiered-minor-col are mutually exclusive");
     enc_opts_base.normalize_per_fold = train_opts_base.nfolds > 0;
+    enc_opts_base.method = train_opts_base.method;
+    enc_opts_base.nfolds = static_cast<uint32_t>(train_opts_base.nfolds);
     if (train_opts_base.cv_scores && train_opts_base.nfolds == 0)
         throw std::runtime_error("--cv-scores requires --nfolds (there are no fold models to score)");
     // Fold-selection flags do nothing without folds; refuse rather than silently

@@ -64,8 +64,14 @@ struct EncodeOptions {
     bool        normalize_per_fold = false;
     // How the matrix is held: "dense" (4 or 8 bytes per cell), "packed" (2 bits
     // per cell; FASTA, and VCF with at most three nonzero genotype values), or
-    // "auto", which is dense for now.
+    // "auto": dense if the run fits in max_mem that way, else packed if the
+    // data can be packed. See memory_model.hpp.
     std::string matrix_storage = "auto";
+    // The train settings the memory model needs: the solver method (its
+    // coefficient-length vectors) and cross-validation folds (one fold matrix,
+    // no grid parallelism).
+    std::string method;
+    uint32_t    nfolds = 0;
 };
 
 EncodeResult encode(const EncodeOptions& opts);

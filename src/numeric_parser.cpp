@@ -290,4 +290,36 @@ std::vector<std::vector<float>> read_pnf_data(
     return data;
 }
 
+std::vector<std::vector<float>> read_pnf_columns(
+    const std::filesystem::path& pnf_path,
+    const pnf::PNFMetadata& meta,
+    const std::vector<int>& rows)
+{
+    std::ifstream in(pnf_path, std::ios::binary);
+    if (!in)
+        throw std::runtime_error("Cannot open PNF file: " + pnf_path.string());
+    in.seekg(static_cast<std::streamoff>(meta.data_offset));
+    if (!in)
+        throw std::runtime_error("Seek failed in: " + pnf_path.string());
+
+    // Samples wanting each file row, in sample order.
+    std::vector<std::vector<uint32_t>> wanted(meta.num_sequences);
+    for (uint32_t i = 0; i < rows.size(); ++i)
+        if (rows[i] >= 0) wanted[static_cast<uint32_t>(rows[i])].push_back(i);
+
+    const uint32_t F = meta.num_features;
+    std::vector<std::vector<float>> columns(F, std::vector<float>(rows.size(), 0.0f));
+    std::vector<float> row(F);
+    for (uint32_t s = 0; s < meta.num_sequences; ++s) {
+        in.read(reinterpret_cast<char*>(row.data()),
+                static_cast<std::streamsize>(uint64_t(F) * sizeof(float)));
+        if (!in)
+            throw std::runtime_error("Read failed in: " + pnf_path.string());
+        for (uint32_t i : wanted[s])
+            for (uint32_t f = 0; f < F; ++f)
+                columns[f][i] = row[f];
+    }
+    return columns;
+}
+
 } // namespace numeric
