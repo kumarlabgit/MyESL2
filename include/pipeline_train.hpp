@@ -47,14 +47,17 @@ struct TrainOptions {
     bool        adaptive_sparsification = false;
     std::string adaptive_l1_spec = "0.1,0.3,0.1";    // produces 0.1, 0.2, 0.3
     std::string adaptive_l2_spec = "0.1,0.3,0.1"; // produces 0.1, 0.2, 0.3
-    // Grid-loop multithreading (see pipeline_train.cpp). 0 or 1 = sequential
-    // (classic skip-ahead applies); >1 runs every grid point in parallel
-    // workers and skip-ahead is disabled during the loop.
-    unsigned int threads = 1;
+    // Grid-loop multithreading (see pipeline_train.cpp). 0 = all cores (the
+    // default); 1 = sequential (classic skip-ahead applies); >1 runs the grid
+    // points in parallel workers and skip-ahead is disabled during the loop.
+    // Train runs fewer when encode found that this many would not fit
+    // --max-mem (EncodeResult::solver_threads).
+    unsigned int threads = 0;
     // When threads > 1 and min_groups > 0: after all workers finish, walk
     // the grid in order and delete the contents of lambda_<idx>/ dirs that
     // single-threaded skip-ahead would have skipped, preserving the dirs
-    // themselves as drphylo aggregation sentinels.
+    // themselves as drphylo aggregation sentinels. Implied when threads == 0,
+    // so a run without --threads keeps the sequential run's models.
     bool         prune_skipped_lambda = false;
     // Group penalty (default "std" preserves current sqrt(feature_count) behavior)
     std::string  group_penalty_type  = "std";
@@ -71,5 +74,17 @@ struct TrainResult {
 };
 
 TrainResult train(const EncodeResult& enc, const TrainOptions& opts);
+
+// The values one --lambda-grid "min,max,step" spec sweeps, as train() runs
+// them: linear, or with use_logspace projected onto a log scale. `which`
+// names the sweep in the note printed when it cannot be projected; null
+// prints nothing. Throws on a malformed spec or a value outside (0,1).
+std::vector<double> lambda_sweep(const std::string& spec, bool use_logspace,
+                                 const char* which = nullptr);
+
+// The lambda pairs train() runs for these options, per penalty term: the
+// grid's points, the lambda file's lines, or 1. Never throws; a spec train()
+// would reject counts as 1.
+uint32_t lambda_pair_count(const TrainOptions& opts);
 
 } // namespace pipeline

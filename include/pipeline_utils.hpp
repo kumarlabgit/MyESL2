@@ -156,6 +156,14 @@ inline void log_rss(const char* label)
 // glibc (Linux) retains freed heap pages by default; without this call,
 // RSS stays high even after large allocations are freed, which can cause
 // OOM when the next large allocation lands on top of the retained pages.
+// A --threads value with 0 (the default) resolved to the number of cores.
+inline unsigned resolve_threads(unsigned threads)
+{
+    if (threads) return threads;
+    const unsigned hw = std::thread::hardware_concurrency();
+    return hw ? hw : 1;
+}
+
 inline void release_freed_heap()
 {
 #ifdef __linux__

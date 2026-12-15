@@ -107,18 +107,6 @@ static void accumulate_gss(const fs::path& gss_path,
     }
 }
 
-// Points in a "min,max,step" lambda spec, counted with the same loop train
-// uses to expand it (1 if the spec does not parse; train then rejects it).
-static uint32_t grid_points(const std::string& spec)
-{
-    double vmin, vmax, vstep; char c1, c2;
-    std::istringstream ss(spec);
-    if (!(ss >> vmin >> c1 >> vmax >> c2 >> vstep) || vstep <= 0) return 1;
-    uint32_t n = 0;
-    for (double v = vmin; v <= vmax + vstep * 1e-9; v += vstep) ++n;
-    return n ? n : 1;
-}
-
 static std::string fmt_mb(uint64_t bytes)
 {
     std::ostringstream oss;
@@ -180,8 +168,7 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
     }
     mem_run.fp64        = (enc_opts.precision == regression::Precision::FP64);
     mem_run.tabular     = (pre_cfg.datatype == "numeric" || pre_cfg.datatype == "vcf");
-    mem_run.solver_threads = std::max(1u, std::min(train_opts.threads,
-        static_cast<unsigned int>(enc_opts.lambda_count)));
+    const unsigned threads = pipeline_utils::resolve_threads(train_opts.threads);
     // Chunk and combo lists name one file per line, so no column is in two
     // groups: an overlap method's field has one entry per column.
     mem_run.coef_vectors = memory_model::coef_vectors(train_opts.method, 1.0);
@@ -221,17 +208,24 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
          || (enc_opts.matrix_storage == "auto" && !mem_run.tabular))
         ? memory_model::Storage::Packed : memory_model::Storage::Dense;
     // The combos train the exploration grid without folds, on as many solver
-    // threads as it has points, up to --threads; the final list trains the
-    // run's own lambdas and folds. Each gets its own costs.
-    const uint32_t combo_points = grid_points(train_opts.adaptive_l1_spec)
-                                * grid_points(train_opts.adaptive_l2_spec);
-    const unsigned combo_threads = std::max(1u, std::min(train_opts.threads, combo_points));
-    auto combo_run = [&](unsigned threads) {
+    // threads as it has points, up to --threads. The final list trains the
+    // run's own lambdas and folds, and is sized for one solver thread: encode
+    // then runs as many as fit, so threads are cut before genes are dropped.
+    uint32_t combo_points = 1;
+    try {
+        combo_points = static_cast<uint32_t>(
+            lambda_sweep(train_opts.adaptive_l1_spec, train_opts.use_logspace).size()
+          * lambda_sweep(train_opts.adaptive_l2_spec, train_opts.use_logspace).size());
+    } catch (const std::exception&) {}   // the combo's train() reports the bad spec
+    const unsigned combo_threads = std::max(1u, std::min(threads, combo_points));
+    auto combo_run = [&](unsigned t) {
         memory_model::Run r = mem_run;
         r.nfolds = 0;
-        r.solver_threads = threads;
+        r.solver_threads = t;
         return r;
     };
+    memory_model::Run final_run = mem_run;
+    final_run.solver_threads = 1;
     // The model is the larger of two linear costs (encode, train); bounding it
     // by the larger fixed part plus the larger slope keeps chunks conservative.
     struct Linear { uint64_t fixed, per_col; };
@@ -243,13 +237,13 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
     };
     // Chunks are sized for that many solver threads, or for fewer when their
     // fixed costs alone leave no room. Chunks hold whole genes, so a combo can
-    // still exceed its estimate; it then runs fewer threads (below).
+    // still exceed its estimate; its encode then runs fewer threads.
     unsigned size_threads = combo_threads;
     while (size_threads > 1
            && enc_opts.max_mem <= linear(combo_run(size_threads)).fixed + largest_alignment)
         --size_threads;
     const Linear combo_cost = linear(combo_run(size_threads));
-    const Linear final_cost = linear(mem_run);
+    const Linear final_cost = linear(final_run);
     const uint64_t fixed   = combo_cost.fixed;
     const uint64_t per_col = combo_cost.per_col;
     std::cout << "[adaptive] sizing chunks for " << memory_model::name(storage)
@@ -258,7 +252,7 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
     if (largest_alignment > 0)
         std::cout << ", plus one alignment buffer of up to " << fmt_mb(largest_alignment);
     if (final_cost.per_col != per_col)
-        std::cout << "; the final list " << final_cost.per_col << " bytes per column";
+        std::cout << "; the final list " << final_cost.per_col << " bytes per column with one solver thread";
     std::cout << "\n";
     // Each combo merges two chunks and reads one alignment at a time at
     // least; peak = 2×chunk_cost + largest alignment + fixed ≤ max_mem.
@@ -270,6 +264,43 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
         throw std::runtime_error(
             "adaptive_sparsification: max_mem (" + fmt_mb(enc_opts.max_mem)
             + ") leaves no room for any gene: " + need + "; try increasing max_mem");
+    }
+    // A gene that cannot fit on its own, on one solver thread, in a combo or
+    // in the final list can never be chosen, and every combo holding it would
+    // exceed max_mem: leave it out.
+    {
+        auto alone = [&](const std::string& stem) {
+            memory_model::Run c = combo_run(1), f = final_run;
+            auto ab = alignment_bytes.find(stem);
+            c.encode_scratch = f.encode_scratch = (ab == alignment_bytes.end() ? 0 : ab->second);
+            const uint64_t cols = sizes.at(stem);
+            return std::max(memory_model::estimate(storage, cols, c).peak(),
+                            memory_model::estimate(storage, cols, f).peak());
+        };
+        std::vector<std::string> too_large;
+        uint64_t smallest = UINT64_MAX;
+        std::vector<std::pair<std::string, fs::path>> kept;
+        for (auto& entry : ordered) {
+            const uint64_t need = alone(entry.first);
+            if (need <= enc_opts.max_mem) { kept.push_back(entry); continue; }
+            too_large.push_back(entry.first);
+            smallest = std::min(smallest, need);
+        }
+        if (kept.empty())
+            throw std::runtime_error(
+                "adaptive_sparsification: no gene fits max_mem (" + fmt_mb(enc_opts.max_mem)
+                + ") on its own in " + memory_model::name(storage) + " storage; the smallest needs "
+                + fmt_mb(smallest) + "; try increasing max_mem"
+                + (storage == memory_model::Storage::Dense && enc_opts.matrix_storage == "dense"
+                   && !mem_run.tabular ? " or --matrix-storage packed" : ""));
+        if (!too_large.empty()) {
+            std::cout << "[adaptive] " << too_large.size() << " gene(s) cannot fit max_mem on their own in "
+                      << memory_model::name(storage) << " storage and are left out:";
+            for (size_t k = 0; k < too_large.size() && k < 10; ++k) std::cout << " " << too_large[k];
+            if (too_large.size() > 10) std::cout << " ...";
+            std::cout << "\n";
+            ordered = std::move(kept);
+        }
     }
     uint64_t target = (enc_opts.max_mem > fixed + largest_alignment)
         ? (enc_opts.max_mem - fixed - largest_alignment) / 2
@@ -338,24 +369,6 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
             combo_pre.list_path = combo_list;
             pipeline::write_preprocess_config(combo_dir, combo_pre);
 
-            // Train on as many of the grid's solver threads as fit max_mem
-            // beside the combo's columns and its largest alignment.
-            uint64_t combo_cols = 0, combo_buffer = 0;
-            for (auto& entry : combo_stems) {
-                combo_cols += sizes.at(entry.first);
-                auto ab = alignment_bytes.find(entry.first);
-                if (ab != alignment_bytes.end()) combo_buffer = std::max(combo_buffer, ab->second);
-            }
-            unsigned solver_threads = combo_threads;
-            for (; solver_threads > 1; --solver_threads) {
-                memory_model::Run r = combo_run(solver_threads);
-                r.encode_scratch = combo_buffer;
-                if (memory_model::estimate(storage, combo_cols, r).peak() <= enc_opts.max_mem) break;
-            }
-            if (solver_threads < combo_threads)
-                std::cout << "[adaptive] combo_" << i << "_" << j << ": " << solver_threads
-                          << " of " << combo_threads << " solver threads, so it fits max_mem\n";
-
             // Encode against max_mem so --matrix-storage auto picks dense
             // when it fits, but never abort: the combo was sized to fit, and
             // the encode's extrapolation can overshoot at the boundary.
@@ -365,22 +378,27 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
             enc_combo.shrink_workers_over_budget = true;
             enc_combo.normalize_per_fold = false;   // the exploration grid has no folds
             enc_combo.nfolds = 0;
-            enc_combo.lambda_count = solver_threads;  // the solver calls that run at once
-            auto enc_result = pipeline::encode(enc_combo);
+            // Chunks hold whole genes, so a combo can exceed its share; encode
+            // then runs as many solver threads as fit, and train that many.
+            enc_combo.solver_threads = combo_threads;
+            enc_combo.lambda_count   = combo_points;
+            {   // freed before the heap is released below
+                auto enc_result = pipeline::encode(enc_combo);
 
-            // Train with 3x3 exploration grid
-            TrainOptions train_combo;
-            train_combo.output_dir           = combo_dir;
-            train_combo.method               = train_opts.method.empty() ? "sg_lasso_logisticr" : train_opts.method;
-            train_combo.precision            = train_opts.precision;
-            train_combo.params               = train_opts.params;
-            train_combo.lambda_grid_specs[0] = train_opts.adaptive_l1_spec;
-            train_combo.lambda_grid_specs[1] = train_opts.adaptive_l2_spec;
-            train_combo.lambda_grid_set      = true;
-            train_combo.use_logspace         = train_opts.use_logspace;
-            train_combo.threads              = solver_threads;
-            train_combo.prune_skipped_lambda = train_opts.prune_skipped_lambda;
-            pipeline::train(enc_result, train_combo);
+                // Train with 3x3 exploration grid
+                TrainOptions train_combo;
+                train_combo.output_dir           = combo_dir;
+                train_combo.method               = train_opts.method.empty() ? "sg_lasso_logisticr" : train_opts.method;
+                train_combo.precision            = train_opts.precision;
+                train_combo.params               = train_opts.params;
+                train_combo.lambda_grid_specs[0] = train_opts.adaptive_l1_spec;
+                train_combo.lambda_grid_specs[1] = train_opts.adaptive_l2_spec;
+                train_combo.lambda_grid_set      = true;
+                train_combo.use_logspace         = train_opts.use_logspace;
+                train_combo.threads              = combo_threads;
+                train_combo.prune_skipped_lambda = train_opts.prune_skipped_lambda;
+                pipeline::train(enc_result, train_combo);
+            }
 
             // Accumulate gss_median.txt
             fs::path gss_path = combo_dir / "gss_median.txt";
@@ -392,7 +410,10 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
             }
 
             // Release freed heap pages back to the OS so the next combo
-            // (or final sublist) can use the physical memory.
+            // (or final sublist) can use the physical memory. The combo's
+            // matrix is freed by now: glibc serves a large allocation from free
+            // heap space before mapping it, so a matrix freed after this trim
+            // would stay resident through the next combo.
             pipeline_utils::release_freed_heap();
         }
     }

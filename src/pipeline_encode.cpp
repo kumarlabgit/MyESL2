@@ -227,7 +227,9 @@ EncodeResult encode(const EncodeOptions& opts)
     mem_run.balanced    = !balanced_rows.empty();
     mem_run.fp64        = (opts.precision == regression::Precision::FP64);
     mem_run.tabular     = (pre.datatype == "numeric" || pre.datatype == "vcf");
-    mem_run.solver_threads = std::max(1u, std::min(num_threads, static_cast<unsigned int>(opts.lambda_count)));
+    mem_run.solver_threads = opts.nfolds > 0 ? 1u
+        : std::max(1u, std::min(pipeline_utils::resolve_threads(opts.solver_threads),
+                                static_cast<unsigned int>(opts.lambda_count)));
     mem_run.nfolds      = opts.nfolds;
     {
         // The overlap methods hold each column once per group containing it;
@@ -264,9 +266,18 @@ EncodeResult encode(const EncodeOptions& opts)
                                     !opts.disable_mc || opts.shrink_workers_over_budget);
     };
     auto describe = [&](const memory_model::Choice& c, uint64_t cols) {
-        return fmt_bytes(c.est.peak()) + " (" + memory_model::name(c.storage) + " matrix "
+        std::string d = fmt_bytes(c.est.peak()) + " (" + memory_model::name(c.storage) + " matrix "
              + fmt_bytes(c.est.matrix) + ", M=" + std::to_string(mem_run.solver_rows)
-             + ", N=" + std::to_string(cols) + ")";
+             + ", N=" + std::to_string(cols);
+        if (c.solver_threads < mem_run.solver_threads)
+            d += ", " + std::to_string(c.solver_threads) + " of "
+               + std::to_string(mem_run.solver_threads) + " solver threads";
+        return d + ")";
+    };
+    // The solver threads the final choice fits, when fewer than train asks for.
+    unsigned solver_cap = 0;
+    auto settle_threads = [&](const memory_model::Choice& c) {
+        solver_cap = c.solver_threads < mem_run.solver_threads ? c.solver_threads : 0;
     };
     // Raised before the matrix is built when the run cannot fit max_mem in any
     // storage it may use; with disable_mc it is only reported.
@@ -560,6 +571,7 @@ EncodeResult encode(const EncodeOptions& opts)
         {
             auto choice = plan(total_cols, opts.max_mem);
             want_packed = (choice.storage == memory_model::Storage::Packed);
+            settle_threads(choice);
             std::cout << "  Peak memory: " << describe(choice, total_cols);
             if (first_estimate > 0)
                 std::cout << " [estimated " << fmt_bytes(first_estimate) << " at 10%]";
@@ -952,6 +964,7 @@ EncodeResult encode(const EncodeOptions& opts)
         {
             auto choice = plan(total_cols, opts.max_mem);
             want_packed = (choice.storage == memory_model::Storage::Packed);
+            settle_threads(choice);
             const unsigned int pass1_workers = encode_workers;
             encode_workers = choice.workers;  // pass 2 holds the matrix as well
             // Pass 1 held its workers' alignments without the matrix; when pass 2
@@ -960,6 +973,7 @@ EncodeResult encode(const EncodeOptions& opts)
             if (!worker_scratch.empty()) {
                 auto r1 = mem_run;
                 r1.encode_scratch = worker_scratch[std::min<size_t>(pass1_workers, worker_scratch.size()) - 1];
+                r1.solver_threads = choice.solver_threads;
                 pass1_peak = memory_model::estimate(choice.storage, 0, r1).peak();
             }
             std::cout << "  Peak memory: ";
@@ -1292,6 +1306,10 @@ EncodeResult encode(const EncodeOptions& opts)
             new_seq_names[i]    = hyp_seq_names[balanced_rows[i]];
         }
         matrix        = matrix->subset_rows(balanced_rows);
+        // The unbalanced matrix is freed. Once the heap has large free regions
+        // (a combo or clade after the first), glibc builds a matrix there
+        // rather than mapping it, and its pages stay resident until trimmed.
+        pipeline_utils::release_freed_heap();
         hyp_values    = std::move(new_hyp_values);
         hyp_seq_names = std::move(new_seq_names);
         N = n_kept;
@@ -1333,6 +1351,7 @@ EncodeResult encode(const EncodeOptions& opts)
     // every solver call.
     result.matrix             = fm::in_precision(std::move(matrix),
                                                  opts.precision == regression::Precision::FP64);
+    pipeline_utils::release_freed_heap();   // the float matrix an fp64 copy replaced
     std::cout << "Feature matrix storage: " << result.matrix->storage() << ", "
               << fmt_bytes(result.matrix->bytes()) << "\n";
     if (deferred_norm) result.fold_normalize = opts.feature_normalize;
@@ -1344,6 +1363,7 @@ EncodeResult encode(const EncodeOptions& opts)
     result.is_overlapping     = is_overlapping;
     result.N                  = N;
     result.total_cols         = total_cols;
+    result.solver_threads     = solver_cap;
     result.precision          = opts.precision;
     result.combined_map_path  = opts.output_dir / "combined.map";
     result.alignment_table_path = opts.output_dir / "alignment_table.txt";

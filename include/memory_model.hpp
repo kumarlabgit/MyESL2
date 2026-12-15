@@ -23,8 +23,9 @@
 //            field and (ol_sg_lasso) one label per field entry, and per
 //            concurrent solver call its coefficient-length vectors (see
 //            coef_vectors), sample-length vectors and, for packed storage,
-//            the decode tile. Cross-validation adds one fold's training rows
-//            as their own matrix.
+//            the decode tile; choose() runs as many solver threads as fit.
+//            Cross-validation adds one fold's training rows as their own
+//            matrix.
 //
 // Checked against measured peak RSS (modelled / measured, MiB unless noted):
 //   DrPhylo 2,000 genes, 97 x 2,473,175, fp32, 8 threads, sg_lasso:
@@ -41,7 +42,8 @@
 //     1 thread 117 / 94, 4 threads 358 / 335; with aln_10 added, 4 threads
 //     asked, under 250 MB: 2 workers 204 / 180, under 300 MB: 3 workers 284 / 260
 //   FASTA, 2 highly variable alignments of 84 x 40,000, 1,483,330 columns,
-//     packed, 3x3 grid on 6 threads: 309 / 287
+//     packed, 3x3 grid on 6 threads: 309 / 287; with --class-bal up (88 rows)
+//     on 4 threads 265 / 247, and as adaptive combos after earlier ones <= 258
 // All but the last were measured before main() fixed glibc's mmap threshold;
 // the same run then measured 346, its workers' freed memory still resident.
 // Label and solver figures are rounded up, so the model errs toward
@@ -197,47 +199,57 @@ inline Estimate estimate(Storage s, uint64_t cols, const Run& r)
     return e;
 }
 
-/// The storage and encode worker count to use under a --max-mem budget
-/// (0 = unlimited): the requested storage, or for "auto" dense if it fits with
-/// any worker count and else packed when the data can be packed; then the
-/// most workers, up to `workers`, that fit. `scratch` is worker_scratch() of
-/// what each worker holds (empty: nothing, and `workers` is kept). `fits`
-/// reports whether the choice fits. When nothing does, `shrink_when_over`
-/// picks the workers: the most that do not raise the peak above what one
-/// worker needs, so a run over budget because of its matrix still encodes in
-/// parallel; or, when false, all of them (the run ignores the budget).
-struct Choice { Storage storage; Estimate est; bool fits; unsigned workers; };
+/// The storage, encode worker count and solver thread count to use under a
+/// --max-mem budget (0 = unlimited).
+///
+/// Storage is the requested one, or for "auto" dense if it fits with all
+/// r.solver_threads, else packed if the data can be packed and it does; when
+/// neither fits with all of them, whichever fits with more (dense on a tie).
+/// Then the most encode workers, up to `workers`, and the most solver threads,
+/// up to r.solver_threads, that fit. Workers raise only the encode peak and
+/// threads only the train peak, so each is fitted on its own. `scratch` is
+/// worker_scratch() of what each worker holds (empty: nothing, and `workers`
+/// is kept). `fits` reports whether the choice fits. When it cannot, with one
+/// worker and one thread, `shrink_when_over` picks the counts: the most that
+/// do not raise the peak above that minimum, so a run over budget because of
+/// its matrix still runs in parallel; or, when false, all of them (the run
+/// ignores the budget).
+struct Choice { Storage storage; Estimate est; bool fits; unsigned workers; unsigned solver_threads; };
 
 inline Choice choose(const std::string& requested, bool packable, uint64_t cols,
-                     Run r, uint64_t max_mem,
+                     const Run& r, uint64_t max_mem,
                      const std::vector<uint64_t>& scratch = {}, unsigned workers = 1,
                      bool shrink_when_over = true)
 {
-    auto fits = [&](const Estimate& e) { return max_mem == 0 || e.peak() <= max_mem; };
+    const unsigned top_threads = std::max(1u, r.solver_threads);
+    const unsigned top_workers = scratch.empty() ? 1u
+        : std::max(1u, std::min<unsigned>(workers, static_cast<unsigned>(scratch.size())));
+    auto at = [&](Storage s, unsigned w, unsigned t) {
+        Run q = r;
+        q.encode_scratch = scratch.empty() ? 0 : scratch[w - 1];
+        q.solver_threads = t;
+        Choice c{s, estimate(s, cols, q), false, scratch.empty() ? workers : w, t};
+        c.fits = max_mem == 0 || c.est.peak() <= max_mem;
+        return c;
+    };
     auto best = [&](Storage s) {
-        auto at = [&](unsigned w) {
-            r.encode_scratch = scratch.empty() ? 0 : scratch[w - 1];
-            Choice c{s, estimate(s, cols, r), false, scratch.empty() ? workers : w};
-            c.fits = fits(c.est);
-            return c;
-        };
-        const unsigned top = scratch.empty() ? 1u
-            : std::max(1u, std::min<unsigned>(workers, static_cast<unsigned>(scratch.size())));
-        if (max_mem == 0) return at(top);
-        const Choice one = at(1);
-        if (!one.fits && !shrink_when_over) return at(top);
+        if (max_mem == 0) return at(s, top_workers, top_threads);
+        const Choice one = at(s, 1, 1);
+        if (!one.fits && !shrink_when_over) return at(s, top_workers, top_threads);
         const uint64_t limit = one.fits ? max_mem : one.est.peak();
-        for (unsigned w = top; w > 1; --w) {
-            Choice c = at(w);
-            if (c.est.peak() <= limit) return c;
-        }
-        return one;
+        unsigned w = top_workers, t = top_threads;
+        while (w > 1 && at(s, w, 1).est.encode > limit) --w;
+        while (t > 1 && at(s, 1, t).est.train > limit) --t;
+        return at(s, w, t);
     };
     if (requested == "dense" || (requested != "packed" && !packable)) return best(Storage::Dense);
     if (requested == "packed") return best(Storage::Packed);
-    Choice d = best(Storage::Dense);
-    if (d.fits) return d;
-    return best(Storage::Packed);
+    const Choice d = best(Storage::Dense);
+    if (d.fits && d.solver_threads == top_threads) return d;
+    const Choice p = best(Storage::Packed);
+    if (p.fits && p.solver_threads == top_threads) return p;
+    if (d.fits && (!p.fits || d.solver_threads >= p.solver_threads)) return d;
+    return p;
 }
 
 } // namespace memory_model

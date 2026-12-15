@@ -34,6 +34,9 @@ struct EncodeResult {
     std::string  datatype;            // passed through for train/evaluate
     std::vector<size_t> group_var_site_counts;  // per-group polymorphic position count
     std::vector<size_t> group_feature_lengths;  // per-group feature column count
+    // Set when the memory model cut the solver calls that run at once to fit
+    // max_mem: train() runs no more grid workers than this. 0 = no limit.
+    unsigned     solver_threads  = 0;
 };
 
 struct EncodeOptions {
@@ -55,7 +58,12 @@ struct EncodeOptions {
     // disable_mc=1) runs every worker, true (adaptive's own encodes, sized to
     // fit) runs as few as keep the overshoot smallest.
     bool     shrink_workers_over_budget = false;
-    uint32_t lambda_count = 1;   // number of lambda pairs (for peak memory estimate)
+    // The solver calls train() runs at once, for the memory model: the fewer
+    // of its --threads (0 = all cores) and its lambda pairs, or one with folds.
+    // Encode runs fewer when that many would not fit max_mem; see
+    // EncodeResult::solver_threads.
+    unsigned solver_threads = 0;
+    uint32_t lambda_count = 1;   // lambda pairs per penalty term (lambda_pair_count)
     // Column-wise feature transform for numeric and VCF input, fitted on the rows
     // left after class balancing. Modes: none|center|zscore|slep.
     // The "auto" sentinel is resolved by main.cpp after datatype is known:

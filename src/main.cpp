@@ -167,7 +167,8 @@ void print_help_train(const char* prog_name) {
         "    --prune-skipped-lambda       with --threads > 1 and --min-groups > 0, after the\n"
         "                                 parallel grid finishes, delete contents of lambda_N/\n"
         "                                 dirs that the single-threaded run would have skipped\n"
-        "                                 (preserves dirs as drphylo sentinels)\n"
+        "                                 (preserves dirs as drphylo sentinels). Implied when\n"
+        "                                 --threads is not given.\n"
         "    --param <key>=<value>        pass option to solver\n"
         "      intercept=false            disable intercept term\n"
         "      field=<path>               group-index CSV (overlapping group methods)\n"
@@ -231,7 +232,9 @@ void print_help_train(const char* prog_name) {
         "    --cache-dir DIR              directory for .pff/.pnf/.vnf cache (default: ./pff_cache)\n"
         "    --min-minor N                min non-major non-indel count to keep a position (default: 1)\n"
         "    --threads N                  worker threads for preprocessing and the\n"
-        "                                 lambda grid loop (default: all cores). When >1,\n"
+        "                                 lambda grid loop (default: all cores); the grid\n"
+        "                                 runs fewer at once when more would not fit\n"
+        "                                 --max-mem. When >1,\n"
         "                                 consider OPENBLAS_NUM_THREADS=1 to avoid\n"
         "                                 nested-parallelism oversubscription in the solver.\n"
         "                                 Grid-loop parallelism is disabled when --nfolds > 0.\n"
@@ -770,25 +773,9 @@ int run_train(int argc, char* argv[]) {
     if (train_opts.nfolds > 0 && train_opts.method.empty())
         throw std::runtime_error("--nfolds requires --method");
 
-    // Compute lambda count for peak memory estimation
-    if (train_opts.lambda_grid_set) {
-        auto count_steps = [](const std::string& spec) -> uint32_t {
-            double vmin, vmax, vstep; char c1, c2;
-            std::istringstream ss(spec);
-            if (!(ss >> vmin >> c1 >> vmax >> c2 >> vstep) || vstep <= 0) return 1;
-            uint32_t n = 0;
-            for (double v = vmin; v <= vmax + vstep * 1e-9; v += vstep) ++n;
-            return n ? n : 1;
-        };
-        enc_opts.lambda_count = count_steps(train_opts.lambda_grid_specs[0])
-                              * count_steps(train_opts.lambda_grid_specs[1]);
-    } else if (!train_opts.lambda_file_path.empty()) {
-        std::ifstream lf(train_opts.lambda_file_path);
-        uint32_t n = 0; std::string line;
-        while (std::getline(lf, line))
-            if (!line.empty() && line[0] != '#') ++n;
-        enc_opts.lambda_count = n ? n : 1;
-    }
+    // The solver calls train runs at once, for the memory model.
+    enc_opts.lambda_count   = pipeline::lambda_pair_count(train_opts);
+    enc_opts.solver_threads = train_opts.threads;
 
     if (het_mode_set) validate_het_mode(pre_opts.het_mode, pre_opts.datatype);
     // The per-gene minor-allele summary columns are produced by the FASTA
@@ -868,6 +855,9 @@ int run_train(int argc, char* argv[]) {
         }
 
         train_hypothesis(pre, enc, tr, no_evaluate);
+        // Return the clade's matrix and label map to the OS before the next
+        // clade encodes; freed heap pages otherwise stay resident.
+        pipeline_utils::release_freed_heap();
     }
 
     std::cout << "\nFinished " << hyp_files.size() << " clade(s) from "
@@ -1266,25 +1256,9 @@ int run_drphylo(int argc, char* argv[]) {
         train_opts_base.lambda_grid_set = true;
     }
 
-    // Lambda count for peak memory estimation
-    if (train_opts_base.lambda_grid_set) {
-        auto count_steps = [](const std::string& spec) -> uint32_t {
-            double vmin, vmax, vstep; char c1, c2;
-            std::istringstream ss(spec);
-            if (!(ss >> vmin >> c1 >> vmax >> c2 >> vstep) || vstep <= 0) return 1;
-            uint32_t n = 0;
-            for (double v = vmin; v <= vmax + vstep * 1e-9; v += vstep) ++n;
-            return n ? n : 1;
-        };
-        enc_opts_base.lambda_count = count_steps(train_opts_base.lambda_grid_specs[0])
-                                   * count_steps(train_opts_base.lambda_grid_specs[1]);
-    } else if (!train_opts_base.lambda_file_path.empty()) {
-        std::ifstream lf(train_opts_base.lambda_file_path);
-        uint32_t n = 0; std::string line;
-        while (std::getline(lf, line))
-            if (!line.empty() && line[0] != '#') ++n;
-        enc_opts_base.lambda_count = n ? n : 1;
-    }
+    // The solver calls train runs at once, for the memory model.
+    enc_opts_base.lambda_count   = pipeline::lambda_pair_count(train_opts_base);
+    enc_opts_base.solver_threads = train_opts_base.threads;
 
     fs::create_directories(output_dir);
 
@@ -1370,6 +1344,9 @@ int run_drphylo(int argc, char* argv[]) {
             auto train_result = pipeline::train(enc, t_opts);
             eval_models(train_result.weights_paths, /*only_missing=*/false);
         }
+        // Return the clade's matrix and label map to the OS before the next
+        // clade encodes; freed heap pages otherwise stay resident.
+        pipeline_utils::release_freed_heap();
 
         auto agg = pipeline::evaluate_drphylo_aggregate(run_dir, grid_rmse_cutoff, grid_acc_cutoff,
                                                         viz_gene_limit, viz_species_limit);
@@ -1531,25 +1508,9 @@ int run_aim(int argc, char* argv[]) {
     if (!has_lambda) { train_opts_base.lambda_grid_specs[0]="0.1,0.9,0.1"; train_opts_base.lambda_grid_specs[1]="0.0001,0.0002,0.0001"; train_opts_base.lambda_grid_set=true; }
     if (!has_method) train_opts_base.method = "sg_lasso_logisticr";
 
-    // Lambda count for peak memory estimation
-    if (train_opts_base.lambda_grid_set) {
-        auto count_steps = [](const std::string& spec) -> uint32_t {
-            double vmin, vmax, vstep; char c1, c2;
-            std::istringstream ss(spec);
-            if (!(ss >> vmin >> c1 >> vmax >> c2 >> vstep) || vstep <= 0) return 1;
-            uint32_t n = 0;
-            for (double v = vmin; v <= vmax + vstep * 1e-9; v += vstep) ++n;
-            return n ? n : 1;
-        };
-        enc_opts_base.lambda_count = count_steps(train_opts_base.lambda_grid_specs[0])
-                                   * count_steps(train_opts_base.lambda_grid_specs[1]);
-    } else if (!train_opts_base.lambda_file_path.empty()) {
-        std::ifstream lf(train_opts_base.lambda_file_path);
-        uint32_t n = 0; std::string line;
-        while (std::getline(lf, line))
-            if (!line.empty() && line[0] != '#') ++n;
-        enc_opts_base.lambda_count = n ? n : 1;
-    }
+    // The solver calls train runs at once, for the memory model.
+    enc_opts_base.lambda_count   = pipeline::lambda_pair_count(train_opts_base);
+    enc_opts_base.solver_threads = train_opts_base.threads;
 
     // Read hypothesis
     std::vector<std::string> hyp_species;
@@ -1618,6 +1579,9 @@ int run_aim(int argc, char* argv[]) {
             run_manifest::write(iter_dir, manifest);
             pipeline::train(enc, t_opts);
         }
+        // Return the iteration's matrix and label map to the OS before the
+        // next iteration encodes; freed heap pages otherwise stay resident.
+        pipeline_utils::release_freed_heap();
 
         // Read feature weights — check penalty subdirs when multi-penalty output exists
         std::vector<std::pair<double,std::string>> feature_rank;

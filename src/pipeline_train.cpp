@@ -223,6 +223,76 @@ sorted_pss(const std::map<std::string, double>& pss)
 
 } // anonymous namespace
 
+std::vector<double> lambda_sweep(const std::string& spec, bool use_logspace, const char* which)
+{
+    std::vector<double> vals;
+    double vmin, vmax, vstep;
+    char c1, c2;
+    std::istringstream ss(spec);
+    if (!(ss >> vmin >> c1 >> vmax >> c2 >> vstep) || c1 != ',' || c2 != ',')
+        throw std::runtime_error("--lambda-grid spec must be 'min,max,step': " + spec);
+    if (vstep <= 0.0) throw std::runtime_error("lambda-grid step must be > 0");
+    for (double v = vmin; v <= vmax + vstep * 1e-9; v += vstep)
+        vals.push_back(v);
+    for (double v : vals) validate_lambda_in_open_unit(v);
+    if (!use_logspace) return vals;
+
+    // Anchor logspace endpoints to [vmin, vmax_effective] where vmax_effective is the
+    // largest sweep value strictly < vmax AND < 1. Indices map uniformly onto [0,1] so
+    // the largest sweep value projects to vmax_effective exactly.
+    //
+    // Collect the anchorable values separately rather than erasing in place. A
+    // single-point spec (min == max) has nothing strictly below vmax, so an
+    // in-place erase would empty the sweep and the size guard below could no
+    // longer put it back -- leaving an empty Cartesian product and a baffling
+    // "no valid pairs" error.
+    std::vector<double> kept;
+    kept.reserve(vals.size());
+    for (double v : vals)
+        if (v < vmax && v < 1.0) kept.push_back(v);
+
+    if (kept.size() < 2) {
+        // Nothing to anchor to; leave the linear sweep untouched. A
+        // deliberately fixed lambda is normal usage and stays quiet;
+        // a real sweep that could not be projected is worth flagging.
+        if (which && vals.size() > 1)
+            std::cerr << "Note: --use-logspace left the " << which
+                      << " sweep linear; fewer than two of its values fall"
+                         " below its max.\n";
+        return vals;
+    }
+
+    const double vmin_eff = kept.front();
+    const double vmax_eff = kept.back();
+    const double ratio = vmax_eff / vmin_eff;
+    const size_t N = kept.size();
+    for (size_t i = 0; i < N; ++i) {
+        double t = static_cast<double>(i) / static_cast<double>(N - 1);
+        kept[i] = vmin_eff * std::pow(ratio, t);
+    }
+    return kept;
+}
+
+uint32_t lambda_pair_count(const TrainOptions& opts)
+{
+    if (!opts.lambda_file_path.empty()) {
+        std::ifstream lf(opts.lambda_file_path);
+        uint32_t n = 0;
+        std::string line;
+        while (std::getline(lf, line))
+            if (!line.empty() && line[0] != '#') ++n;
+        return n ? n : 1;
+    }
+    if (!opts.lambda_grid_set) return 1;
+    try {
+        const size_t n = lambda_sweep(opts.lambda_grid_specs[0], opts.use_logspace).size()
+                       * lambda_sweep(opts.lambda_grid_specs[1], opts.use_logspace).size();
+        return n ? static_cast<uint32_t>(n) : 1;
+    } catch (const std::exception&) {
+        return 1;   // train() rejects the spec with this same error
+    }
+}
+
 TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
     // Step 1: Merge enc.extra_params into a local copy of opts.params
     // extra_params takes precedence (e.g. sWeight path set by class balancing)
@@ -293,63 +363,8 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
             validate_lambda_in_open_unit(lp[1]);
         }
     } else if (opts.lambda_grid_set) {
-        auto parse_spec = [](const std::string& spec, double& vmax_out) {
-            std::vector<double> vals;
-            double vmin, vmax, vstep;
-            char c1, c2;
-            std::istringstream ss(spec);
-            if (!(ss >> vmin >> c1 >> vmax >> c2 >> vstep) || c1 != ',' || c2 != ',')
-                throw std::runtime_error("--lambda-grid spec must be 'min,max,step': " + spec);
-            if (vstep <= 0.0) throw std::runtime_error("lambda-grid step must be > 0");
-            for (double v = vmin; v <= vmax + vstep * 1e-9; v += vstep)
-                vals.push_back(v);
-            vmax_out = vmax;
-            return vals;
-        };
-        double vmax1 = 0.0, vmax2 = 0.0;
-        auto v1 = parse_spec(opts.lambda_grid_specs[0], vmax1);
-        auto v2 = parse_spec(opts.lambda_grid_specs[1], vmax2);
-        for (double v : v1) validate_lambda_in_open_unit(v);
-        for (double v : v2) validate_lambda_in_open_unit(v);
-        if (opts.use_logspace) {
-            // Anchor logspace endpoints to [vmin, vmax_effective] where vmax_effective is the
-            // largest sweep value strictly < vmax AND < 1. Indices map uniformly onto [0,1] so
-            // the largest sweep value projects to vmax_effective exactly.
-            auto project = [](std::vector<double>& vals, double vmax, const char* which) {
-                // Collect the anchorable values separately rather than erasing in
-                // place. A single-point spec (min == max) has nothing strictly
-                // below vmax, so an in-place erase would empty the sweep and the
-                // size guard below could no longer put it back -- leaving an empty
-                // Cartesian product and a baffling "no valid pairs" error.
-                std::vector<double> kept;
-                kept.reserve(vals.size());
-                for (double v : vals)
-                    if (v < vmax && v < 1.0) kept.push_back(v);
-
-                if (kept.size() < 2) {
-                    // Nothing to anchor to; leave the linear sweep untouched. A
-                    // deliberately fixed lambda is normal usage and stays quiet;
-                    // a real sweep that could not be projected is worth flagging.
-                    if (vals.size() > 1)
-                        std::cerr << "Note: --use-logspace left the " << which
-                                  << " sweep linear; fewer than two of its values fall"
-                                     " below its max.\n";
-                    return;
-                }
-
-                const double vmin_eff = kept.front();
-                const double vmax_eff = kept.back();
-                const double ratio = vmax_eff / vmin_eff;
-                const size_t N = kept.size();
-                for (size_t i = 0; i < N; ++i) {
-                    double t = static_cast<double>(i) / static_cast<double>(N - 1);
-                    kept[i] = vmin_eff * std::pow(ratio, t);
-                }
-                vals = std::move(kept);
-            };
-            project(v1, vmax1, "lambda1");
-            project(v2, vmax2, "lambda2");
-        }
+        const auto v1 = lambda_sweep(opts.lambda_grid_specs[0], opts.use_logspace, "lambda1");
+        const auto v2 = lambda_sweep(opts.lambda_grid_specs[1], opts.use_logspace, "lambda2");
         fs::path gen_path = output_dir / "lambda_list.txt";
         {
             std::ofstream f(gen_path);
@@ -844,14 +859,25 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
     // Effective thread count for the grid loop. Force single-thread when nfolds>0
     // (CV + grid + solver threads is three-level nested parallelism — out of scope
     // for this change).
-    unsigned int n_threads = opts.threads == 0 ? 1 : opts.threads;
+    unsigned int n_threads = pipeline_utils::resolve_threads(opts.threads);
     if (opts.nfolds > 0 && n_threads > 1) {
-        std::cerr << "Note: --threads > 1 ignored when --nfolds > 0 "
-                     "(grid-level parallelism only supported for non-CV mode).\n";
+        if (opts.threads > 1)
+            std::cerr << "Note: --threads > 1 ignored when --nfolds > 0 "
+                         "(grid-level parallelism only supported for non-CV mode).\n";
         n_threads = 1;
     }
     if (n_threads > static_cast<unsigned int>(lambdas.size()))
         n_threads = static_cast<unsigned int>(lambdas.size());
+    // Encode sized the run for this many concurrent solver calls, the most
+    // that fit --max-mem. The loop keeps the path n_threads picks (parallel
+    // runs no skip-ahead), so the models a run produces do not depend on
+    // --max-mem; only the worker count drops.
+    unsigned int n_workers = n_threads;
+    if (enc.solver_threads > 0 && n_workers > enc.solver_threads) {
+        std::cout << "  Solver threads: " << enc.solver_threads << " of " << n_workers
+                  << ", so the run fits --max-mem\n";
+        n_workers = enc.solver_threads;
+    }
 
     // Hoist the idempotent "field" param assignment out of the per-point body so
     // concurrent workers don't race on map insertion. The conditional depends
@@ -1309,9 +1335,11 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
                                     "min-groups skip-ahead (early break)");
     } else {
         // ---- Parallel path (nfolds==0 only; no skip-ahead during loop) ----
-        const bool prune_enabled =
-            opts.prune_skipped_lambda && opts.min_groups > 0 && skip_ahead_valid;
-        std::cout << "  Grid loop parallelism: " << n_threads << " worker(s), "
+        // Without --threads (threads == 0), the grid runs on every core but
+        // keeps the sequential run's models: --min-groups pruning is implied.
+        const bool prune_enabled = (opts.prune_skipped_lambda || opts.threads == 0)
+                                && opts.min_groups > 0 && skip_ahead_valid;
+        std::cout << "  Grid loop parallelism: " << n_workers << " worker(s), "
                   << lambdas.size() << " point(s) — skip-ahead disabled in-loop"
                   << (prune_enabled ? " (post-hoc prune enabled)\n" : "\n");
         if (opts.prune_skipped_lambda && !prune_enabled)
@@ -1409,8 +1437,8 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
         };
 
         std::vector<std::thread> workers;
-        workers.reserve(n_threads);
-        for (unsigned i = 0; i < n_threads; ++i)
+        workers.reserve(n_workers);
+        for (unsigned i = 0; i < n_workers; ++i)
             workers.emplace_back(worker);
         for (auto& t : workers) t.join();
         pipeline_utils::log_rss("train: after all lambda pairs");
