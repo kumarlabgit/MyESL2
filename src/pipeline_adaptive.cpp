@@ -110,7 +110,7 @@ static void accumulate_gss(const fs::path& gss_path,
 static std::string fmt_mb(uint64_t bytes)
 {
     std::ostringstream oss;
-    oss.precision(1);
+    oss.precision(2);
     oss << std::fixed << bytes / double(1u << 20) << " MB";
     return oss.str();
 }
@@ -221,11 +221,15 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
     std::cout << "\n";
     // Each combo merges two chunks and reads one alignment at a time at
     // least; peak = 2×chunk_cost + largest alignment + fixed ≤ max_mem.
-    if (largest_alignment > 0 && enc_opts.max_mem <= fixed + largest_alignment)
+    if (enc_opts.max_mem <= fixed + largest_alignment) {
+        std::string need = "the run's fixed costs (" + fmt_mb(fixed) + ")";
+        if (largest_alignment > 0)
+            need += " and a buffer for its largest alignment (" + fmt_mb(largest_alignment) + ")";
+        need += " already need all of it";
         throw std::runtime_error(
-            "adaptive_sparsification: the largest alignment (" + fmt_mb(largest_alignment)
-            + ") does not fit max_mem beside the run's fixed costs (" + fmt_mb(fixed)
-            + "); try increasing max_mem");
+            "adaptive_sparsification: max_mem (" + fmt_mb(enc_opts.max_mem)
+            + ") leaves no room for any gene: " + need + "; try increasing max_mem");
+    }
     uint64_t target = (enc_opts.max_mem > fixed + largest_alignment)
         ? (enc_opts.max_mem - fixed - largest_alignment) / 2
         : 0;
@@ -299,6 +303,7 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
             EncodeOptions enc_combo = enc_opts;
             enc_combo.output_dir = combo_dir;
             enc_combo.disable_mc = true;
+            enc_combo.shrink_workers_over_budget = true;
             enc_combo.normalize_per_fold = false;   // the exploration grid has no folds
             enc_combo.nfolds = 0;
             auto enc_result = pipeline::encode(enc_combo);
@@ -395,6 +400,7 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
     // still guides --matrix-storage auto.
     EncodeOptions enc_final_opts = enc_opts;
     enc_final_opts.disable_mc = true;
+    enc_final_opts.shrink_workers_over_budget = true;
     auto enc_final = pipeline::encode(enc_final_opts);
     pipeline::train(enc_final, train_opts);
 

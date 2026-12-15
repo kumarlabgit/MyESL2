@@ -51,6 +51,10 @@ struct EncodeOptions {
     regression::Precision precision = regression::Precision::FP32;
     uint64_t max_mem    = uint64_t(8) * 1024 * 1024 * 1024;  // abort if estimated matrix exceeds this (bytes); default 8 GB
     bool     disable_mc = false; // if true, warn instead of throwing on max_mem exceeded
+    // With disable_mc, when no FASTA worker count fits max_mem: false (--param
+    // disable_mc=1) runs every worker, true (adaptive's own encodes, sized to
+    // fit) runs as few as keep the overshoot smallest.
+    bool     shrink_workers_over_budget = false;
     uint32_t lambda_count = 1;   // number of lambda pairs (for peak memory estimate)
     // Column-wise feature transform for numeric and VCF input, fitted on the rows
     // left after class balancing. Modes: none|center|zscore|slep.

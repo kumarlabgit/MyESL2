@@ -198,14 +198,16 @@ inline Estimate estimate(Storage s, uint64_t cols, const Run& r)
 /// any worker count and else packed when the data can be packed; then the
 /// most workers, up to `workers`, that fit. `scratch` is worker_scratch() of
 /// what each worker holds (empty: nothing, and `workers` is kept). `fits`
-/// reports whether the choice fits; when nothing does, `workers` is the most
-/// that do not raise the peak above what one worker needs, so a run over
-/// budget because of its matrix still encodes in parallel.
+/// reports whether the choice fits. When nothing does, `shrink_when_over`
+/// picks the workers: the most that do not raise the peak above what one
+/// worker needs, so a run over budget because of its matrix still encodes in
+/// parallel; or, when false, all of them (the run ignores the budget).
 struct Choice { Storage storage; Estimate est; bool fits; unsigned workers; };
 
 inline Choice choose(const std::string& requested, bool packable, uint64_t cols,
                      Run r, uint64_t max_mem,
-                     const std::vector<uint64_t>& scratch = {}, unsigned workers = 1)
+                     const std::vector<uint64_t>& scratch = {}, unsigned workers = 1,
+                     bool shrink_when_over = true)
 {
     auto fits = [&](const Estimate& e) { return max_mem == 0 || e.peak() <= max_mem; };
     auto best = [&](Storage s) {
@@ -219,6 +221,7 @@ inline Choice choose(const std::string& requested, bool packable, uint64_t cols,
             : std::max(1u, std::min<unsigned>(workers, static_cast<unsigned>(scratch.size())));
         if (max_mem == 0) return at(top);
         const Choice one = at(1);
+        if (!one.fits && !shrink_when_over) return at(top);
         const uint64_t limit = one.fits ? max_mem : one.est.peak();
         for (unsigned w = top; w > 1; --w) {
             Choice c = at(w);

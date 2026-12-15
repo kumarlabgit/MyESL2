@@ -260,7 +260,8 @@ EncodeResult encode(const EncodeOptions& opts)
     unsigned int encode_workers = num_threads;
     auto plan = [&](uint64_t cols, uint64_t budget) {
         return memory_model::choose(opts.matrix_storage, packable, cols, mem_run, budget,
-                                    worker_scratch, encode_workers);
+                                    worker_scratch, encode_workers,
+                                    !opts.disable_mc || opts.shrink_workers_over_budget);
     };
     auto describe = [&](const memory_model::Choice& c, uint64_t cols) {
         return fmt_bytes(c.est.peak()) + " (" + memory_model::name(c.storage) + " matrix "
@@ -953,7 +954,19 @@ EncodeResult encode(const EncodeOptions& opts)
             want_packed = (choice.storage == memory_model::Storage::Packed);
             const unsigned int pass1_workers = encode_workers;
             encode_workers = choice.workers;  // pass 2 holds the matrix as well
-            std::cout << "  Peak memory: " << describe(choice, total_cols);
+            // Pass 1 held its workers' alignments without the matrix; when pass 2
+            // runs fewer, pass 1 can be the higher peak.
+            uint64_t pass1_peak = 0;
+            if (!worker_scratch.empty()) {
+                auto r1 = mem_run;
+                r1.encode_scratch = worker_scratch[std::min<size_t>(pass1_workers, worker_scratch.size()) - 1];
+                pass1_peak = memory_model::estimate(choice.storage, 0, r1).peak();
+            }
+            std::cout << "  Peak memory: ";
+            if (pass1_peak > choice.est.peak())
+                std::cout << fmt_bytes(pass1_peak) << " in pass 1, reading " << pass1_workers
+                          << " alignments at once; pass 2 ";
+            std::cout << describe(choice, total_cols);
             if (first_estimate > 0)
                 std::cout << " [estimated " << fmt_bytes(first_estimate) << " at 10%]";
             std::cout << "\n";
@@ -1506,7 +1519,7 @@ std::map<std::string, uint64_t> encode_sizes(const EncodeOptions& opts)
         for (auto& t : threads) t.join();
 
     } else {
-        // ---- FASTA branch: run encoder, count columns, discard result ----
+        // ---- FASTA branch: count columns as encode pass 1 does ----
         std::vector<fs::path> pff_paths;
         for (auto& fasta_path : all_fasta_paths) {
             fs::path pff_path = cache_dir / (fasta_path.stem().string() + ".pff");
@@ -1546,22 +1559,14 @@ std::map<std::string, uint64_t> encode_sizes(const EncodeOptions& opts)
                 }
                 std::string stem = pff_paths[idx].stem().string();
                 try {
-                    uint64_t ncols;
-                    if (opts.minor_column || opts.tiered_minor_col) {
-                        auto meta = encoder::count_pff_columns(
-                            pff_paths[idx], hyp_seq_names, min_minor,
-                            opts.drop_major, opts.dropout_labels, skip_x,
-                            opts.minor_column, opts.tiered_minor_col);
-                        ncols = meta.num_cols + (meta.has_minor_col ? 1 : 0)
-                              + meta.num_tiered_minor_cols;
-                    } else {
-                        auto result = pre.use_dlt
-                            ? encoder::encode_pff_dlt(pff_paths[idx], hyp_seq_names, min_minor,
-                                                      opts.drop_major, opts.dropout_labels, skip_x)
-                            : encoder::encode_pff(pff_paths[idx], hyp_seq_names, min_minor,
-                                                  opts.drop_major, opts.dropout_labels, skip_x);
-                        ncols = result.columns.size();
-                    }
+                    // Count as encode's pass 1 does: the alignment and its column
+                    // map, never the columns themselves.
+                    auto meta = encoder::count_pff_columns(
+                        pff_paths[idx], hyp_seq_names, min_minor,
+                        opts.drop_major, opts.dropout_labels, skip_x,
+                        opts.minor_column, opts.tiered_minor_col);
+                    const uint64_t ncols = meta.num_cols + (meta.has_minor_col ? 1 : 0)
+                                         + meta.num_tiered_minor_cols;
                     std::lock_guard<std::mutex> lock(sizes_mutex);
                     sizes[stem] = ncols;
                     ++done_count;
