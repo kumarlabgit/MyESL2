@@ -2,6 +2,7 @@
 #include <math.h>
 #include <string.h>
 #include <stdint.h>
+#include "overlapping_workspace.hpp"
 
 
 /*
@@ -18,7 +19,7 @@
  *
  * The file is implemented in the following in Matlab:
  *
- * x=overlapping(v, p, g, lambda1, lambda2, w, G, Y, maxIter, flag, tol);
+ * x=overlapping(v, p, g, lambda1, lambda2, w, G, Y, maxIter, flag, tol, ws);
  *
  * x and v are vectors of dimension p
  *
@@ -374,19 +375,13 @@ inline void dualityGap(double *gap, double *penalty2,
  *
  */
 
-inline void overlapping_gd(double *x, double *gap, double *penalty2,
+// The body of overlapping_gd(), on scratch buffers that alias nothing else
+// (as fresh malloc()s did): without __restrict the compiler must assume
+// they might, and an olsg solve ran ~6% slower.
+inline void overlapping_gd_body(double *x, double *gap, double *penalty2,
         double *v, int p, int g, double lambda1, double lambda2,
-        double *w, const int32_t *G, double *Y, int maxIter, int flag, double tol){
-
-    int YSize=(int) w[3*(g-1) +1]+1;
-    double *u=(double *)malloc(sizeof(double)*p);
-    double *y=(double *)malloc(sizeof(double)*p);
-
-    double *xnew=(double *)malloc(sizeof(double)*p);
-    double *Ynew=(double *)malloc(sizeof(double)* YSize );
-
-    int *zeroGroupFlag=(int *)malloc(sizeof(int)*g);
-    int *entrySignFlag=(int *)malloc(sizeof(int)*p);
+        double *w, const int32_t *G, double *Y, int maxIter, int flag, double tol,
+        int YSize, double *__restrict u, double *__restrict y, double *__restrict xnew, double *__restrict Ynew, int *__restrict zeroGroupFlag, int *__restrict entrySignFlag){
     int pp, gg;
     int i, j, iterStep;
     double twoNorm,temp, L=1, leftValue, rightValue, gapR, penalty2R;
@@ -723,13 +718,20 @@ inline void overlapping_gd(double *x, double *gap, double *penalty2,
             x[i]=-x[i];
         }
     }
+}
 
-    free (u);
-    free (y);
-    free (xnew);
-    free (Ynew);
-    free (zeroGroupFlag);
-    free (entrySignFlag);
+inline void overlapping_gd(double *x, double *gap, double *penalty2,
+        double *v, int p, int g, double lambda1, double lambda2,
+        double *w, const int32_t *G, double *Y, int maxIter, int flag, double tol, OverlappingWorkspace<double>& ws){
+    int YSize=(int) w[3*(g-1) +1]+1;
+    ws.u.resize(p);
+    ws.y.resize(p);
+    ws.xnew.resize(p);
+    ws.Ynew.resize(YSize);
+    ws.zeroGroupFlag.resize(g);
+    ws.entrySignFlag.resize(p);
+    overlapping_gd_body(x, gap, penalty2, v, p, g, lambda1, lambda2, w, G, Y, maxIter, flag, tol,
+        YSize, ws.u.data(), ws.y.data(), ws.xnew.data(), ws.Ynew.data(), ws.zeroGroupFlag.data(), ws.entrySignFlag.data());
 }
 
 
@@ -863,25 +865,13 @@ inline void gradientDescentStep(double *xnew, double *Ynew,
  *
  */
 
-inline void overlapping_agd(double *x, double *gap, double *penalty2,
+// The body of overlapping_agd(), on scratch buffers that alias nothing else
+// (as fresh malloc()s did): without __restrict the compiler must assume
+// they might, and an olsg solve ran ~6% slower.
+inline void overlapping_agd_body(double *x, double *gap, double *penalty2,
         double *v, int p, int g, double lambda1, double lambda2,
-        double *w, const int32_t *G, double *Y, int maxIter, int flag, double tol){
-
-    int YSize=(int) w[3*(g-1) +1]+1;
-    double *u=(double *)malloc(sizeof(double)*p);
-    double *y=(double *)malloc(sizeof(double)*p);
-
-    double *xnew=(double *)malloc(sizeof(double)*p);
-    double *Ynew=(double *)malloc(sizeof(double)* YSize );
-
-    double *xS=(double *)malloc(sizeof(double)*p);
-    double *YS=(double *)malloc(sizeof(double)* YSize );
-
-    /*double *xp=(double *)malloc(sizeof(double)*p);*/
-    double *Yp=(double *)malloc(sizeof(double)* YSize );
-
-    int *zeroGroupFlag=(int *)malloc(sizeof(int)*g);
-    int *entrySignFlag=(int *)malloc(sizeof(int)*p);
+        double *w, const int32_t *G, double *Y, int maxIter, int flag, double tol,
+        int YSize, double *__restrict u, double *__restrict y, double *__restrict xnew, double *__restrict Ynew, double *__restrict xS, double *__restrict YS, double *__restrict Yp, int *__restrict zeroGroupFlag, int *__restrict entrySignFlag){
 
     int pp, gg;
     int i, j, iterStep;
@@ -1351,20 +1341,24 @@ inline void overlapping_agd(double *x, double *gap, double *penalty2,
         }
     }
 
-    free (u);
-    free (y);
-
-    free (xnew);
-    free (Ynew);
-
-    free (xS);
-    free (YS);
-
     /*free (xp);*/
-    free (Yp);
+}
 
-    free (zeroGroupFlag);
-    free (entrySignFlag);
+inline void overlapping_agd(double *x, double *gap, double *penalty2,
+        double *v, int p, int g, double lambda1, double lambda2,
+        double *w, const int32_t *G, double *Y, int maxIter, int flag, double tol, OverlappingWorkspace<double>& ws){
+    int YSize=(int) w[3*(g-1) +1]+1;
+    ws.u.resize(p);
+    ws.y.resize(p);
+    ws.xnew.resize(p);
+    ws.Ynew.resize(YSize);
+    ws.xS.resize(p);
+    ws.YS.resize(YSize);
+    ws.Yp.resize(YSize);
+    ws.zeroGroupFlag.resize(g);
+    ws.entrySignFlag.resize(p);
+    overlapping_agd_body(x, gap, penalty2, v, p, g, lambda1, lambda2, w, G, Y, maxIter, flag, tol,
+        YSize, ws.u.data(), ws.y.data(), ws.xnew.data(), ws.Ynew.data(), ws.xS.data(), ws.YS.data(), ws.Yp.data(), ws.zeroGroupFlag.data(), ws.entrySignFlag.data());
 }
 
 
@@ -1379,20 +1373,20 @@ inline void overlapping_agd(double *x, double *gap, double *penalty2,
 
 inline void overlapping(double *x, double *gap, double *penalty2,
         double *v, int p, int g, double lambda1, double lambda2,
-        double *w, const int32_t *G, double *Y, int maxIter, int flag, double tol){
+        double *w, const int32_t *G, double *Y, int maxIter, int flag, double tol, OverlappingWorkspace<double>& ws){
     switch(flag){
         case 0:
         case 1:
             overlapping_gd(x, gap, penalty2,
             v,  p, g, lambda1, lambda2,
-            w, G, Y, maxIter, flag,tol);
+            w, G, Y, maxIter, flag,tol, ws);
             break;
         case 2:
         case 3:
 
             overlapping_agd(x, gap, penalty2,
             v,  p, g, lambda1, lambda2,
-            w, G, Y, maxIter, flag-2,tol);
+            w, G, Y, maxIter, flag-2,tol, ws);
 
             break;
         default:
@@ -1400,7 +1394,7 @@ inline void overlapping(double *x, double *gap, double *penalty2,
 
             overlapping_agd(x, gap, penalty2,
             v,  p, g, lambda1, lambda2,
-            w, G, Y, maxIter, 0,tol);
+            w, G, Y, maxIter, 0,tol, ws);
             break;
     }
 

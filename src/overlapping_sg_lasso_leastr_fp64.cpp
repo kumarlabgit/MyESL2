@@ -321,6 +321,8 @@ arma::vec& OLSGLassoLeastRFP64::Train(const fm::FeatureMatrix& features,
   std::vector<double> funVal(opts_maxIter);
 
   opts_ind = opts_ind.t();
+  // overlapping()'s scratch, reused by every call in this solve.
+  OverlappingWorkspace<double> ows;
 
   for (int iterStep = 0; iterStep < opts_maxIter; iterStep++)
   {
@@ -349,7 +351,7 @@ arma::vec& OLSGLassoLeastRFP64::Train(const fm::FeatureMatrix& features,
 		  for(int i = 1; i <= 100; i = i + 1)
 		  {
 			for (size_t j = 0; j < n; j++) x[j] = s[j] - g_pre[j] / L;
-			overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, lambda1/L, l2_high/L, opts_ind.memptr(), field.data(), Y.data(), opts_maxIter2, opts_flag2, opts_tol2);
+			overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, lambda1/L, l2_high/L, opts_ind.memptr(), field.data(), Y.data(), opts_maxIter2, opts_flag2, opts_tol2, ows);
 			//Check if x is zeroed out
 			double max_abs_x = 0;
 			for (size_t j = 0; j < (size_t)n; j++) { double ax = std::abs(x[j]); if (ax > max_abs_x) max_abs_x = ax; }
@@ -368,7 +370,7 @@ arma::vec& OLSGLassoLeastRFP64::Train(const fm::FeatureMatrix& features,
 		  {
 			l2_target = (l2_high + l2_low) / 2.0;
 			for (size_t j = 0; j < n; j++) x[j] = s[j] - g_pre[j] / L;
-			overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, lambda1/L, l2_target/L, opts_ind.memptr(), field.data(), Y.data(), opts_maxIter2, opts_flag2, opts_tol2);
+			overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, lambda1/L, l2_target/L, opts_ind.memptr(), field.data(), Y.data(), opts_maxIter2, opts_flag2, opts_tol2, ows);
 			//Check if x is zeroed out
 			double max_abs_x = 0;
 			for (size_t j = 0; j < (size_t)n; j++) { double ax = std::abs(x[j]); if (ax > max_abs_x) max_abs_x = ax; }
@@ -404,7 +406,7 @@ arma::vec& OLSGLassoLeastRFP64::Train(const fm::FeatureMatrix& features,
       // before it first writes x.
       for (size_t i = 0; i < n; i++) x[i] = s[i] - g_pre[i] * invL;
 
-      overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, lambda1/L, lambda2/L, opts_ind.memptr(), field.data(), Y.data(), opts_maxIter2, opts_flag2, opts_tol2);
+      overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, lambda1/L, lambda2/L, opts_ind.memptr(), field.data(), Y.data(), opts_maxIter2, opts_flag2, opts_tol2, ows);
 
       // ||x - s||^2 accumulated in one pass, without storing x - s
       double xs_sq = 0;
