@@ -29,6 +29,9 @@
 #include "regression.hpp"
 #include "pipeline_psc.hpp"
 #include "vcf_parser.hpp"
+#ifdef __linux__
+#include <malloc.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -2004,6 +2007,17 @@ static bool is_help_flag(const std::string& s) {
 }
 
 int main(int argc, char* argv[]) {
+#if defined(__GLIBC__) && defined(M_MMAP_THRESHOLD)
+    // Fix glibc's mmap threshold. Left dynamic, it rises to the largest block
+    // freed so far (up to 32 MiB); solver vectors and alignment buffers then
+    // come from per-thread arenas, and malloc_trim cannot return the free top
+    // of those. What a finished worker freed stayed resident and the main
+    // thread could not reuse it: 60-170 MiB on 6 threads, carried from one
+    // adaptive combo to the next. Fixed, blocks of 1 MiB or more are mapped
+    // and unmapped directly, and the trim threshold stays at 128 KiB. No
+    // measurable cost in speed.
+    mallopt(M_MMAP_THRESHOLD, 1 << 20);
+#endif
     try {
         if (argc < 2) {
             print_overview(argv[0]);

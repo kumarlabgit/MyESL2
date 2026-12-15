@@ -40,6 +40,10 @@
 //   FASTA, 4 alignments of 84 x 1,000,000 positions, 22,910 columns:
 //     1 thread 117 / 94, 4 threads 358 / 335; with aln_10 added, 4 threads
 //     asked, under 250 MB: 2 workers 204 / 180, under 300 MB: 3 workers 284 / 260
+//   FASTA, 2 highly variable alignments of 84 x 40,000, 1,483,330 columns,
+//     packed, 3x3 grid on 6 threads: 309 / 287
+// All but the last were measured before main() fixed glibc's mmap threshold;
+// the same run then measured 346, its workers' freed memory still resident.
 // Label and solver figures are rounded up, so the model errs toward
 // overestimating; the fixed baseline makes it ~20 MB high on tiny runs.
 // ---------------------------------------------------------------------------

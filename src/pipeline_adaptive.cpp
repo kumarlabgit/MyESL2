@@ -107,6 +107,18 @@ static void accumulate_gss(const fs::path& gss_path,
     }
 }
 
+// Points in a "min,max,step" lambda spec, counted with the same loop train
+// uses to expand it (1 if the spec does not parse; train then rejects it).
+static uint32_t grid_points(const std::string& spec)
+{
+    double vmin, vmax, vstep; char c1, c2;
+    std::istringstream ss(spec);
+    if (!(ss >> vmin >> c1 >> vmax >> c2 >> vstep) || vstep <= 0) return 1;
+    uint32_t n = 0;
+    for (double v = vmin; v <= vmax + vstep * 1e-9; v += vstep) ++n;
+    return n ? n : 1;
+}
+
 static std::string fmt_mb(uint64_t bytes)
 {
     std::ostringstream oss;
@@ -208,21 +220,50 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
         (enc_opts.matrix_storage == "packed"
          || (enc_opts.matrix_storage == "auto" && !mem_run.tabular))
         ? memory_model::Storage::Packed : memory_model::Storage::Dense;
+    // The combos train the exploration grid without folds, on as many solver
+    // threads as it has points, up to --threads; the final list trains the
+    // run's own lambdas and folds. Each gets its own costs.
+    const uint32_t combo_points = grid_points(train_opts.adaptive_l1_spec)
+                                * grid_points(train_opts.adaptive_l2_spec);
+    const unsigned combo_threads = std::max(1u, std::min(train_opts.threads, combo_points));
+    auto combo_run = [&](unsigned threads) {
+        memory_model::Run r = mem_run;
+        r.nfolds = 0;
+        r.solver_threads = threads;
+        return r;
+    };
     // The model is the larger of two linear costs (encode, train); bounding it
     // by the larger fixed part plus the larger slope keeps chunks conservative.
-    constexpr uint64_t kSlopeCols = uint64_t(1) << 30;
-    const uint64_t fixed   = memory_model::estimate(storage, 0, mem_run).peak();
-    const uint64_t per_col = (memory_model::estimate(storage, kSlopeCols, mem_run).peak() - fixed
-                              + kSlopeCols - 1) / kSlopeCols;
+    struct Linear { uint64_t fixed, per_col; };
+    auto linear = [&](const memory_model::Run& r) {
+        constexpr uint64_t kSlopeCols = uint64_t(1) << 30;
+        const uint64_t f = memory_model::estimate(storage, 0, r).peak();
+        return Linear{f, (memory_model::estimate(storage, kSlopeCols, r).peak() - f
+                          + kSlopeCols - 1) / kSlopeCols};
+    };
+    // Chunks are sized for that many solver threads, or for fewer when their
+    // fixed costs alone leave no room. Chunks hold whole genes, so a combo can
+    // still exceed its estimate; it then runs fewer threads (below).
+    unsigned size_threads = combo_threads;
+    while (size_threads > 1
+           && enc_opts.max_mem <= linear(combo_run(size_threads)).fixed + largest_alignment)
+        --size_threads;
+    const Linear combo_cost = linear(combo_run(size_threads));
+    const Linear final_cost = linear(mem_run);
+    const uint64_t fixed   = combo_cost.fixed;
+    const uint64_t per_col = combo_cost.per_col;
     std::cout << "[adaptive] sizing chunks for " << memory_model::name(storage)
-              << " storage: " << per_col << " bytes per column";
+              << " storage: " << per_col << " bytes per column with "
+              << size_threads << " solver thread(s)";
     if (largest_alignment > 0)
         std::cout << ", plus one alignment buffer of up to " << fmt_mb(largest_alignment);
+    if (final_cost.per_col != per_col)
+        std::cout << "; the final list " << final_cost.per_col << " bytes per column";
     std::cout << "\n";
     // Each combo merges two chunks and reads one alignment at a time at
     // least; peak = 2×chunk_cost + largest alignment + fixed ≤ max_mem.
-    if (enc_opts.max_mem <= fixed + largest_alignment) {
-        std::string need = "the run's fixed costs (" + fmt_mb(fixed) + ")";
+    if (enc_opts.max_mem <= std::max(fixed, final_cost.fixed) + largest_alignment) {
+        std::string need = "the run's fixed costs (" + fmt_mb(std::max(fixed, final_cost.fixed)) + ")";
         if (largest_alignment > 0)
             need += " and a buffer for its largest alignment (" + fmt_mb(largest_alignment) + ")";
         need += " already need all of it";
@@ -297,6 +338,24 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
             combo_pre.list_path = combo_list;
             pipeline::write_preprocess_config(combo_dir, combo_pre);
 
+            // Train on as many of the grid's solver threads as fit max_mem
+            // beside the combo's columns and its largest alignment.
+            uint64_t combo_cols = 0, combo_buffer = 0;
+            for (auto& entry : combo_stems) {
+                combo_cols += sizes.at(entry.first);
+                auto ab = alignment_bytes.find(entry.first);
+                if (ab != alignment_bytes.end()) combo_buffer = std::max(combo_buffer, ab->second);
+            }
+            unsigned solver_threads = combo_threads;
+            for (; solver_threads > 1; --solver_threads) {
+                memory_model::Run r = combo_run(solver_threads);
+                r.encode_scratch = combo_buffer;
+                if (memory_model::estimate(storage, combo_cols, r).peak() <= enc_opts.max_mem) break;
+            }
+            if (solver_threads < combo_threads)
+                std::cout << "[adaptive] combo_" << i << "_" << j << ": " << solver_threads
+                          << " of " << combo_threads << " solver threads, so it fits max_mem\n";
+
             // Encode against max_mem so --matrix-storage auto picks dense
             // when it fits, but never abort: the combo was sized to fit, and
             // the encode's extrapolation can overshoot at the boundary.
@@ -306,6 +365,7 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
             enc_combo.shrink_workers_over_budget = true;
             enc_combo.normalize_per_fold = false;   // the exploration grid has no folds
             enc_combo.nfolds = 0;
+            enc_combo.lambda_count = solver_threads;  // the solver calls that run at once
             auto enc_result = pipeline::encode(enc_combo);
 
             // Train with 3x3 exploration grid
@@ -318,7 +378,7 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
             train_combo.lambda_grid_specs[1] = train_opts.adaptive_l2_spec;
             train_combo.lambda_grid_set      = true;
             train_combo.use_logspace         = train_opts.use_logspace;
-            train_combo.threads              = train_opts.threads;
+            train_combo.threads              = solver_threads;
             train_combo.prune_skipped_lambda = train_opts.prune_skipped_lambda;
             pipeline::train(enc_result, train_combo);
 
@@ -349,8 +409,8 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
     // Greedy pick within max_mem (accounting for solver + process overhead)
     std::vector<StemEntry> chosen_stems;
     uint64_t total_bytes = 0;
-    uint64_t final_budget = (enc_opts.max_mem > fixed)
-        ? enc_opts.max_mem - fixed : 0;
+    uint64_t final_budget = (enc_opts.max_mem > final_cost.fixed)
+        ? enc_opts.max_mem - final_cost.fixed : 0;
 
     // Build a map from stem → original path for fast lookup
     std::unordered_map<std::string, fs::path> stem_to_path;
@@ -360,7 +420,7 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
     uint64_t chosen_buffer = 0;  // the largest alignment chosen: one worker's buffer
     for (auto& [score, stem] : ranked) {
         if (!sizes.count(stem)) continue;
-        uint64_t cost = sizes.at(stem) * per_col;
+        uint64_t cost = sizes.at(stem) * final_cost.per_col;
         auto ab = alignment_bytes.find(stem);
         const uint64_t buffer = std::max(chosen_buffer, ab == alignment_bytes.end() ? 0 : ab->second);
         if (total_bytes + cost + buffer <= final_budget) {
