@@ -1,4 +1,5 @@
 #include "pipeline_train.hpp"
+#include "blas_threads.hpp"
 #include "feature_normalize.hpp"
 #include "group_penalty.hpp"
 #include "pipeline_utils.hpp"
@@ -1377,6 +1378,7 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
         std::exception_ptr first_error;
 
         auto worker = [&]() {
+            blas_threads::GridBlasThreads::worker_single();
             while (true) {
                 {
                     std::lock_guard<std::mutex> lk(err_mutex);
@@ -1436,11 +1438,15 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
             }
         };
 
-        std::vector<std::thread> workers;
-        workers.reserve(n_workers);
-        for (unsigned i = 0; i < n_workers; ++i)
-            workers.emplace_back(worker);
-        for (auto& t : workers) t.join();
+        {
+            // The workers already fill the cores; OpenBLAS runs on one thread each.
+            blas_threads::GridBlasThreads blas_single;
+            std::vector<std::thread> workers;
+            workers.reserve(n_workers);
+            for (unsigned i = 0; i < n_workers; ++i)
+                workers.emplace_back(worker);
+            for (auto& t : workers) t.join();
+        }
         pipeline_utils::log_rss("train: after all lambda pairs");
 
         if (first_error) std::rethrow_exception(first_error);

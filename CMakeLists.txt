@@ -139,9 +139,11 @@ else()
     # on it. The Ubuntu runner toolchain happens to be permissive enough
     # to let it through, but linking Threads::Threads is correct on both.
     find_package(Threads REQUIRED)
+    # CMAKE_DL_LIBS: dlsym (include/blas_threads.hpp) is in libdl before glibc 2.34.
     target_link_libraries(myesl2 PRIVATE
         ${DEPS_DIR}/libopenblas.so
         Threads::Threads
+        ${CMAKE_DL_LIBS}
     )
     # Copy both libopenblas.so and libopenblas.so.0 (the SONAME the linker
     # actually looks for at runtime) so $ORIGIN resolution works.

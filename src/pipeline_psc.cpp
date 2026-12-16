@@ -1,4 +1,5 @@
 #include "pipeline_psc.hpp"
+#include "blas_threads.hpp"
 #include "encoder.hpp"
 #include "group_penalty.hpp"
 #include "input_detection.hpp"
@@ -1990,6 +1991,7 @@ void run_psc(const PscOptions& opts) {
                     std::atomic<size_t> next_lambda{0};
 
                     auto worker = [&]() {
+                        blas_threads::GridBlasThreads::worker_single();
                         while (true) {
                             size_t li = next_lambda.fetch_add(1);
                             if (li >= lambda_grid.size()) break;
@@ -1997,6 +1999,8 @@ void run_psc(const PscOptions& opts) {
                         }
                     };
 
+                    // The workers already fill the cores; OpenBLAS runs on one thread each.
+                    blas_threads::GridBlasThreads blas_single;
                     std::vector<std::thread> threads;
                     threads.reserve(n_threads);
                     for (unsigned int i = 0; i < n_threads; ++i)
