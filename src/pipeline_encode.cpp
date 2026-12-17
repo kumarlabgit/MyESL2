@@ -84,10 +84,7 @@ EncodeResult encode(const EncodeOptions& opts)
     // 3. num_threads
     // ----------------------------------------------------------------
     unsigned int num_threads = pre.num_threads;
-    if (num_threads == 0) {
-        num_threads = std::thread::hardware_concurrency();
-        if (num_threads == 0) num_threads = 1;
-    }
+    if (num_threads == 0) num_threads = pipeline_utils::available_cores();
 
     process_log::Section plog(opts.output_dir / "process_log.txt", "encode");
     plog.param("hyp_path",      opts.hyp_path)
@@ -1405,10 +1402,7 @@ std::map<std::string, uint64_t> encode_sizes(const EncodeOptions& opts)
     // 3. num_threads
     // ----------------------------------------------------------------
     unsigned int num_threads = pre.num_threads;
-    if (num_threads == 0) {
-        num_threads = std::thread::hardware_concurrency();
-        if (num_threads == 0) num_threads = 1;
-    }
+    if (num_threads == 0) num_threads = pipeline_utils::available_cores();
 
     // ----------------------------------------------------------------
     // 4. Read hypothesis file

@@ -147,8 +147,7 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
     bool no_visualize            = opts.no_visualize;
 
     unsigned int num_threads = opts.num_threads;
-    if (num_threads == 0) num_threads = std::thread::hardware_concurrency();
-    if (num_threads == 0) num_threads = 1;
+    if (num_threads == 0) num_threads = pipeline_utils::available_cores();
 
     fs::path cache_dir = opts.cache_dir;
     if (cache_dir.empty()) cache_dir = fs::current_path() / "pff_cache";

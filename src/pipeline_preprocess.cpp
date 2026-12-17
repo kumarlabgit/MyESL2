@@ -85,10 +85,7 @@ std::vector<fs::path> preprocess(const PreprocessOptions& opts)
     // --- Resolve mutable working copy of options ---
     PreprocessOptions resolved = opts;
 
-    if (resolved.num_threads == 0) {
-        resolved.num_threads = std::thread::hardware_concurrency();
-        if (resolved.num_threads == 0) resolved.num_threads = 1;
-    }
+    if (resolved.num_threads == 0) resolved.num_threads = pipeline_utils::available_cores();
 
     if (resolved.cache_dir.empty()) {
         resolved.cache_dir = fs::current_path() / "pff_cache";

@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 #ifdef __linux__
+#include <cerrno>
+#include <sched.h>           // sched_getaffinity
 #include <malloc.h>          // malloc_trim
 #elif defined(__APPLE__)
 #include <malloc/malloc.h>   // malloc_zone_pressure_relief
@@ -152,18 +154,41 @@ inline void log_rss(const char* label)
         std::cout << "  [RSS] " << label << ": " << fmt_rss(rss) << "\n";
 }
 
-// Ask the platform allocator to return freed pages to the OS.
-// glibc (Linux) retains freed heap pages by default; without this call,
-// RSS stays high even after large allocations are freed, which can cause
-// OOM when the next large allocation lands on top of the retained pages.
-// A --threads value with 0 (the default) resolved to the number of cores.
-inline unsigned resolve_threads(unsigned threads)
+// The cores this process may run on: on Linux its CPU affinity mask, which
+// taskset, Slurm and cgroup cpusets set; elsewhere every core. A CPU quota
+// (cgroup cpu.max, docker --cpus) is not seen.
+inline unsigned available_cores()
 {
-    if (threads) return threads;
+#ifdef __linux__
+    // cpu_set_t holds 1024 CPUs; sched_getaffinity fails with EINVAL when the
+    // kernel supports more, so grow the set until it fits.
+    for (int ncpus = 1024; ncpus <= (1 << 16); ncpus *= 2) {
+        cpu_set_t* set = CPU_ALLOC(ncpus);
+        if (!set) break;
+        const size_t size = CPU_ALLOC_SIZE(ncpus);
+        CPU_ZERO_S(size, set);
+        const int rc = sched_getaffinity(0, size, set);
+        const int err = errno;
+        const int count = rc == 0 ? CPU_COUNT_S(size, set) : 0;
+        CPU_FREE(set);
+        if (count > 0) return static_cast<unsigned>(count);
+        if (rc == 0 || err != EINVAL) break;
+    }
+#endif
     const unsigned hw = std::thread::hardware_concurrency();
     return hw ? hw : 1;
 }
 
+// A --threads value with 0 (the default) resolved to the available cores.
+inline unsigned resolve_threads(unsigned threads)
+{
+    return threads ? threads : available_cores();
+}
+
+// Ask the platform allocator to return freed pages to the OS.
+// glibc (Linux) retains freed heap pages by default; without this call,
+// RSS stays high even after large allocations are freed, which can cause
+// OOM when the next large allocation lands on top of the retained pages.
 inline void release_freed_heap()
 {
 #ifdef __linux__

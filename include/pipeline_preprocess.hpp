@@ -15,7 +15,7 @@ struct PreprocessOptions {
     fs::path     binary_dir;      // directory of the executable (for data_defs.ini lookup)
     pff::Orientation orientation  = pff::Orientation::COLUMN_MAJOR;
     std::string  datatype         = "universal";
-    unsigned int num_threads      = 0;   // 0 → hardware_concurrency
+    unsigned int num_threads      = 0;   // 0 → pipeline_utils::available_cores()
     int          min_minor        = 2;
     bool         use_dlt          = false;
     // VCF genotype encoding (datatype == "vcf"): "dosage" | "presence" | "alt-dominant".

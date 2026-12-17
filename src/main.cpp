@@ -233,7 +233,8 @@ void print_help_train(const char* prog_name) {
         "    --cache-dir DIR              directory for .pff/.pnf/.vnf cache (default: ./pff_cache)\n"
         "    --min-minor N                min non-major non-indel count to keep a position (default: 1)\n"
         "    --threads N                  worker threads for preprocessing and the\n"
-        "                                 lambda grid loop (default: all cores); the grid\n"
+        "                                 lambda grid loop (default: every core the run\n"
+        "                                 may use, e.g. under taskset or Slurm); the grid\n"
         "                                 runs fewer at once when more would not fit\n"
         "                                 --max-mem. Grid-loop parallelism is disabled\n"
         "                                 when --nfolds > 0. OpenBLAS runs on one thread,\n"
@@ -1053,7 +1054,7 @@ int run_evaluate(int argc, char* argv[]) {
     eval_opts.weights_path = argv[2];
     eval_opts.list_path    = argv[3];
     eval_opts.output_file  = argv[4];
-    eval_opts.num_threads  = std::thread::hardware_concurrency();
+    eval_opts.num_threads  = pipeline_utils::available_cores();
     if (!eval_opts.num_threads) eval_opts.num_threads = 1;
     eval_opts.cache_dir    = fs::current_path() / "pff_cache";
 
@@ -1312,7 +1313,7 @@ int run_drphylo(int argc, char* argv[]) {
             // Without this the per-clade evaluate would silently fall back to the
             // default genotype encoding and rescale every dosage.
             eopts.het_mode     = pre_cfg.het_mode;
-            eopts.num_threads  = pre_cfg.num_threads ? pre_cfg.num_threads : std::thread::hardware_concurrency();
+            eopts.num_threads  = pre_cfg.num_threads ? pre_cfg.num_threads : pipeline_utils::available_cores();
             eopts.cache_dir    = pre_cfg.cache_dir;
             eopts.minor_alleles_path = run_dir / "minor_alleles.txt";
             eopts.tiered_minor_alleles_path = run_dir / "tiered_minor_alleles.txt";
