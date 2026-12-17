@@ -144,7 +144,7 @@ With `--tree`, each selected clade becomes a hypothesis of its own: the species 
 | `--cache-dir <dir>` | Cache directory for converted `.pff`/`.pnf` files (default: `pff_cache`) |
 | `--min-minor N` | Minimum count of non-major non-indel characters to keep a position (default: 2) |
 | `--auto-bit-ct <pct>` | Set `--min-minor` as a percentage of minority class size (overrides `--min-minor`) |
-| `--threads N` | Worker threads for encoding and for the lambda grid, which solves this many points at once (default: all available cores). While the grid runs in parallel, OpenBLAS runs one thread per point, so `OPENBLAS_NUM_THREADS` does not need setting. Without `--threads`, a `--min-groups` grid is pruned afterwards to the models a single-threaded run keeps, as `--prune-skipped-lambda` does |
+| `--threads N` | Worker threads for encoding and for the lambda grid, which solves this many points at once (default: all available cores). OpenBLAS runs on one thread, so results do not depend on `--threads` or the core count. Setting `OPENBLAS_NUM_THREADS` (or `OMP_NUM_THREADS`) gives runs that solve one lambda at a time (`--threads 1`, a single `--lambda`, `--nfolds`) that many; their fp32 results can then differ in the last bits. A parallel grid always runs OpenBLAS on one thread per point. Without `--threads`, a `--min-groups` grid is pruned afterwards to the models a single-threaded run keeps, as `--prune-skipped-lambda` does |
 | `--dlt` | Use direct lookup table encoder (faster encoding, identical output) |
 | `--drop-major-allele` | Exclude the major allele column from FASTA encoding |
 | `--minor-column` | Add a per-gene binary column indicating presence of any non-major allele |

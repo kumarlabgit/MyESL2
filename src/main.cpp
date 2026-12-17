@@ -29,6 +29,7 @@
 #include "regression.hpp"
 #include "pipeline_psc.hpp"
 #include "vcf_parser.hpp"
+#include "blas_threads.hpp"
 #ifdef __linux__
 #include <malloc.h>
 #endif
@@ -234,9 +235,12 @@ void print_help_train(const char* prog_name) {
         "    --threads N                  worker threads for preprocessing and the\n"
         "                                 lambda grid loop (default: all cores); the grid\n"
         "                                 runs fewer at once when more would not fit\n"
-        "                                 --max-mem. While the grid runs in parallel,\n"
-        "                                 OpenBLAS runs one thread per solver.\n"
-        "                                 Grid-loop parallelism is disabled when --nfolds > 0.\n"
+        "                                 --max-mem. Grid-loop parallelism is disabled\n"
+        "                                 when --nfolds > 0. OpenBLAS runs on one thread,\n"
+        "                                 so results do not depend on --threads; set\n"
+        "                                 OPENBLAS_NUM_THREADS to give runs that solve one\n"
+        "                                 lambda at a time (--threads 1, one --lambda,\n"
+        "                                 --nfolds) more.\n"
         "    --dlt                        use direct lookup table encoder\n"
         "    --datatype <type>            universal (default), protein, nucleotide, numeric, vcf\n"
         "                                 numeric: list file points to whitespace-delimited tabular files\n"
@@ -1981,6 +1985,9 @@ int main(int argc, char* argv[]) {
     // measurable cost in speed.
     mallopt(M_MMAP_THRESHOLD, 1 << 20);
 #endif
+    // One OpenBLAS thread unless the environment names a count, so fp32
+    // results do not depend on --threads (see blas_threads.hpp).
+    blas_threads::use_one_thread_by_default();
     try {
         if (argc < 2) {
             print_overview(argv[0]);
