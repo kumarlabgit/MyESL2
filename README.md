@@ -158,7 +158,7 @@ With `--tree`, each selected clade becomes a hypothesis of its own: the species 
 - `down` — Downsample majority class to match minority class size
 - `weighted` — Apply inverse class weights; writes `sweights.txt`
 
-**Feature normalization modes (`--feature-normalize`, numeric input only):**
+**Feature normalization modes (`--feature-normalize`, numeric and VCF input only):**
 - `none` — No transform; output is byte-identical to disabling normalization
 - `center` — Subtract per-column mean (mean-shifting)
 - `zscore` — Subtract per-column mean and divide by per-column standard deviation, the standard auto-scaling that brings every column to unit variance
@@ -421,7 +421,7 @@ myesl2 aim <list.txt> <hypothesis.txt> <output_dir> [options]
 | `--aim-max-ft N` | Maximum features to accumulate in dropout list (default: 1000) |
 | `--aim-window N` | Top-N features considered per iteration for dropout (default: 100) |
 
-All `train` options are accepted, including `--use-logspace`, `--matrix-storage`, `--feature-normalize` (numeric input only), and the group-penalty flags (`--group-penalty-type`, `--initial-gp-value`, `--final-gp-value`, `--gp-step`). Lambda values must be in `(0,1)`. Defaults applied if not specified:
+All `train` options are accepted, including `--use-logspace`, `--matrix-storage`, `--feature-normalize` (numeric and VCF input only), and the group-penalty flags (`--group-penalty-type`, `--initial-gp-value`, `--final-gp-value`, `--gp-step`). Lambda values must be in `(0,1)`. Defaults applied if not specified:
 - Method: `sg_lasso_logisticr`
 - Lambdas: `--lambda-grid 0.1,0.9,0.1 0.0001,0.0002,0.0001`
 
