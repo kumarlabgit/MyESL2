@@ -4,6 +4,14 @@
 #include <stdint.h>
 #include "overlapping_workspace.hpp"
 
+// One group of G: entries start..end (0-based, inclusive) and the group's
+// weight. The bounds are integers because a float cannot hold every index
+// past 2^24.
+struct OverlapGroup {
+    int32_t start, end;
+    float weight;
+};
+
 
 /*
  * -------------------------------------------------------------------
@@ -30,10 +38,10 @@
  * G is a vector containing the indices for the groups
  * G_1, G_2, ..., G_g
  *
- * w is a 3xg matrix
- * w(1,i) contains the starting index of the i-th group in G
- * w(2,i) contains the ending index   of the i-th group in G
- * w(3,i) contains the weight for the i-th group
+ * w is an array of g OverlapGroup
+ * w[i].start contains the starting index of the i-th group in G
+ * w[i].end   contains the ending index   of the i-th group in G
+ * w[i].weight contains the weight for the i-th group
  *
  * Y is the dual of \|x_{G_i}\|, it is of the same size as G
  *
@@ -50,8 +58,8 @@
  *
  * Note:
  *
- *  1. One should ensure w(2,i)-w(1,i)+1=|G_i|.
- *      !! The program does not check w(2,i)-w(1,i)+1=|G_i|.!!
+ *  1. One should ensure w[i].end-w[i].start+1=|G_i|.
+ *      !! The program does not check w[i].end-w[i].start+1=|G_i|.!!
  *
  *  2. The index in G and w starts from 0
  *
@@ -97,7 +105,7 @@
 inline void identifySomeZeroEntries(float * u, int * zeroGroupFlag, int *entrySignFlag,
         int *pp, int *gg,
         float *v, float lambda1, float lambda2,
-        int p, int g, float * w, const int32_t *G){
+        int p, int g, const OverlapGroup *w, const int32_t *G){
 
     int i, j, newZeroNum, iterStep=0;
     float twoNorm, temp;
@@ -157,23 +165,23 @@ inline void identifySomeZeroEntries(float * u, int * zeroGroupFlag, int *entrySi
                 /*compute the two norm of the */
 
                 twoNorm=0;
-                for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++){
+                for(j=w[i].start ; j<= w[i].end; j++){
                     temp=u[ (int) G[j]];
                     twoNorm+=temp*temp;
                 }
                 twoNorm=sqrt(twoNorm);
 
                 /*
-                printf("\n twoNorm=%2.5f, %2.5f",twoNorm,lambda2 * w[3*i+2]);
+                printf("\n twoNorm=%2.5f, %2.5f",twoNorm,lambda2 * w[i].weight);
                 */
 
                 /*
                  * Test whether this group should be sparse
                  */
-                if (twoNorm<= lambda2 * w[3*i+2] ){
+                if (twoNorm<= lambda2 * w[i].weight ){
                     zeroGroupFlag[i]=0;
 
-                    for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++)
+                    for(j=w[i].start ; j<= w[i].end; j++)
                         u[ (int) G[j]]=0;
 
                     newZeroNum++;
@@ -223,7 +231,7 @@ inline void identifySomeZeroEntries(float * u, int * zeroGroupFlag, int *entrySi
 inline void xFromY(float *x, float *y,
         float *u, float *Y,
         int p, int g, int *zeroGroupFlag,
-        const int32_t *G, float *w){
+        const int32_t *G, const OverlapGroup *w){
 
     int i,j;
 
@@ -234,7 +242,7 @@ inline void xFromY(float *x, float *y,
     for(i=0;i<g;i++){
         if(zeroGroupFlag[i]){ /*this group is non-zero*/
 
-            for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++){
+            for(j=w[i].start ; j<= w[i].end; j++){
                 x[ (int) G[j] ] -= Y[j];
             }
         }
@@ -260,7 +268,7 @@ inline void xFromY(float *x, float *y,
  * YFromx(Y, xnew, Ynew, lambda2, g, zeroGroupFlag, G, w);
  *
  * The idea is that, if x_{G_i} is nonzero,
- *           we compute Y^i as x_{G_i}/ \|x_{G_i}\| * lambda2 * w[3*i+2]
+ *           we compute Y^i as x_{G_i}/ \|x_{G_i}\| * lambda2 * w[i].weight
  *                   otherwise
  *                      Y^i=Ynew^i
  *
@@ -270,7 +278,7 @@ inline void xFromY(float *x, float *y,
 inline void YFromx(float *Y,
         float *xnew, float *Ynew,
         float lambda2, int g, int *zeroGroupFlag,
-        const int32_t *G, float *w){
+        const int32_t *G, const OverlapGroup *w){
 
     int i, j;
     float twoNorm, temp;
@@ -279,7 +287,7 @@ inline void YFromx(float *Y,
         if(zeroGroupFlag[i]){ /*this group is non-zero*/
 
             twoNorm=0;
-            for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++){
+            for(j=w[i].start ; j<= w[i].end; j++){
                 temp=xnew[ (int) G[j] ];
 
                 Y[j]=temp;
@@ -289,14 +297,14 @@ inline void YFromx(float *Y,
             twoNorm=sqrt(twoNorm); /* two norm for x_{G_i}*/
 
             if (twoNorm > 0 ){ /*if x_{G_i} is non-zero*/
-                temp=lambda2 * w[3*i+2] / twoNorm;
+                temp=lambda2 * w[i].weight / twoNorm;
 
-                for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++)
+                for(j=w[i].start ; j<= w[i].end; j++)
                     Y[j] *= temp;
             }
             else  /*if x_{G_j} =0, we let Y^i=Ynew^i*/
             {
-                for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++)
+                for(j=w[i].start ; j<= w[i].end; j++)
                     Y[j]=Ynew[j];
             }
         }
@@ -319,7 +327,7 @@ inline void YFromx(float *Y,
 
 inline void dualityGap(float *gap, float *penalty2,
         float *x, float *Y, int g, int *zeroGroupFlag,
-        const int32_t *G, float *w, float lambda2){
+        const int32_t *G, const OverlapGroup *w, float lambda2){
 
     int i,j;
     float temp, twoNorm, innerProduct;
@@ -333,7 +341,7 @@ inline void dualityGap(float *gap, float *penalty2,
 
             twoNorm=0;innerProduct=0;
 
-            for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++){
+            for(j=w[i].start ; j<= w[i].end; j++){
                 temp=x[ (int) G[j] ];
 
                 twoNorm+=temp*temp;
@@ -341,7 +349,7 @@ inline void dualityGap(float *gap, float *penalty2,
                 innerProduct+=temp * Y[j];
             }
 
-            twoNorm=sqrt(twoNorm)* w[3*i +2];
+            twoNorm=sqrt(twoNorm)* w[i].weight;
 
             *penalty2+=twoNorm;
 
@@ -380,7 +388,7 @@ inline void dualityGap(float *gap, float *penalty2,
 // they might, and an olsg solve ran ~6% slower.
 inline void overlapping_gd_body(float *x, float *gap, float *penalty2,
         float *v, int p, int g, float lambda1, float lambda2,
-        float *w, const int32_t *G, float *Y, int maxIter, int flag, float tol,
+        const OverlapGroup *w, const int32_t *G, float *Y, int maxIter, int flag, float tol,
         int YSize, float *__restrict u, float *__restrict y, float *__restrict xnew, float *__restrict Ynew, int *__restrict zeroGroupFlag, int *__restrict entrySignFlag){
     int pp, gg;
     int i, j, iterStep;
@@ -420,7 +428,7 @@ inline void overlapping_gd_body(float *x, float *gap, float *penalty2,
                 /*compute the two norm of the group*/
                 twoNorm=0;
 
-                for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++){
+                for(j=w[i].start ; j<= w[i].end; j++){
 
                     if (! u[ (int) G[j] ] )
                         Y[j]=0;
@@ -429,15 +437,15 @@ inline void overlapping_gd_body(float *x, float *gap, float *penalty2,
                 }
                 twoNorm=sqrt(twoNorm);
 
-                if (twoNorm > lambda2 * w[3*i+2] ){
-                    temp=lambda2 * w[3*i+2] / twoNorm;
+                if (twoNorm > lambda2 * w[i].weight ){
+                    temp=lambda2 * w[i].weight / twoNorm;
 
-                    for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++)
+                    for(j=w[i].start ; j<= w[i].end; j++)
                         Y[j]*=temp;
                 }
         }
         else{ /*this group is zero*/
-            for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++)
+            for(j=w[i].start ; j<= w[i].end; j++)
                 Y[j]=0;
         }
     }
@@ -493,17 +501,17 @@ inline void overlapping_gd_body(float *x, float *gap, float *penalty2,
                 if(zeroGroupFlag[i]){ /*this group is non-zero*/
 
                     twoNorm=0;
-                    for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++){
+                    for(j=w[i].start ; j<= w[i].end; j++){
                         Ynew[j]= Y[j] + x[ (int) G[j] ] / L;
 
                         twoNorm+=Ynew[j]*Ynew[j];
                     }
                     twoNorm=sqrt(twoNorm);
 
-                    if (twoNorm > lambda2 * w[3*i+2] ){
-                        temp=lambda2 * w[3*i+2] / twoNorm;
+                    if (twoNorm > lambda2 * w[i].weight ){
+                        temp=lambda2 * w[i].weight / twoNorm;
 
-                        for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++)
+                        for(j=w[i].start ; j<= w[i].end; j++)
                             Ynew[j]*=temp;
                     }
                 }
@@ -515,7 +523,7 @@ inline void overlapping_gd_body(float *x, float *gap, float *penalty2,
              *void xFromY(float *x, float *y,
              *            float *u, float *Y,
              *            int p, int g, int *zeroGroupFlag,
-             *            const int32_t *G, float *w)
+             *            const int32_t *G, const OverlapGroup *w)
              */
             xFromY(xnew, y, u, Ynew, p, g, zeroGroupFlag, G, w);
 
@@ -533,7 +541,7 @@ inline void overlapping_gd_body(float *x, float *gap, float *penalty2,
             for(i=0;i<g;i++){
                 if(zeroGroupFlag[i]){ /*this group is non-zero*/
 
-                    for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++){
+                    for(j=w[i].start ; j<= w[i].end; j++){
                         temp=Ynew[j]-Y[j];
 
                         rightValue+=temp * temp;
@@ -581,7 +589,7 @@ inline void overlapping_gd_body(float *x, float *gap, float *penalty2,
          *
          * void dualityGap(float *gap, float *penalty2,
          *               float *x, float *Y, int g, int *zeroGroupFlag,
-         *               const int32_t *G, float *w, float lambda2)
+         *               const int32_t *G, const OverlapGroup *w, float lambda2)
          *
          */
         dualityGap(gap, penalty2, xnew, Ynew, g, zeroGroupFlag, G, w, lambda2);
@@ -629,7 +637,7 @@ inline void overlapping_gd_body(float *x, float *gap, float *penalty2,
              *void YFromx(float *Y,
              *            float *xnew, float *Ynew,
              *            float lambda2, int g, int *zeroGroupFlag,
-             *            const int32_t *G, float *w)
+             *            const int32_t *G, const OverlapGroup *w)
              */
             YFromx(Y, xnew, Ynew, lambda2, g, zeroGroupFlag, G, w);
 
@@ -638,7 +646,7 @@ inline void overlapping_gd_body(float *x, float *gap, float *penalty2,
              *void xFromY(float *x, float *y,
              *            float *u, float *Y,
              *            int p, int g, int *zeroGroupFlag,
-             *            const int32_t *G, float *w)
+             *            const int32_t *G, const OverlapGroup *w)
              *
              */
             xFromY(x, y, u, Y, p, g, zeroGroupFlag, G, w);
@@ -647,7 +655,7 @@ inline void overlapping_gd_body(float *x, float *gap, float *penalty2,
              *
              * void dualityGap(float *gap, float *penalty2,
              *               float *x, float *Y, int g, int *zeroGroupFlag,
-             *               const int32_t *G, float *w, float lambda2)
+             *               const int32_t *G, const OverlapGroup *w, float lambda2)
              *
              */
             dualityGap(&gapR, &penalty2R, x, Y, g, zeroGroupFlag, G, w, lambda2);
@@ -700,12 +708,12 @@ inline void overlapping_gd_body(float *x, float *gap, float *penalty2,
         if (zeroGroupFlag[i]==0)
             penalty2[4]=penalty2[4]+1;
         else{
-            for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++){
+            for(j=w[i].start ; j<= w[i].end; j++){
                 if (x[ (int) G[j] ] !=0)
                     break;
             }
 
-            if (j>(int) w[3*i +1])
+            if (j>w[i].end)
                 penalty2[4]=penalty2[4]+1;
         }
     }
@@ -722,8 +730,8 @@ inline void overlapping_gd_body(float *x, float *gap, float *penalty2,
 
 inline void overlapping_gd(float *x, float *gap, float *penalty2,
         float *v, int p, int g, float lambda1, float lambda2,
-        float *w, const int32_t *G, float *Y, int maxIter, int flag, float tol, OverlappingWorkspace<float>& ws){
-    int YSize=(int) w[3*(g-1) +1]+1;
+        const OverlapGroup *w, const int32_t *G, float *Y, int maxIter, int flag, float tol, OverlappingWorkspace<float>& ws){
+    int YSize=w[g-1].end+1;
     ws.u.resize(p);
     ws.y.resize(p);
     ws.xnew.resize(p);
@@ -744,7 +752,7 @@ inline void overlapping_gd(float *x, float *gap, float *penalty2,
  *  gradientDescentStep(float *xnew, float *Ynew,
         float *LL, float *u,
         float *x, float *Y, int p, int g, int * zeroGroupFlag,
-        const int32_t *G, float *w)
+        const int32_t *G, const OverlapGroup *w)
  *
  */
 
@@ -752,7 +760,7 @@ inline void overlapping_gd(float *x, float *gap, float *penalty2,
 inline void gradientDescentStep(float *xnew, float *Ynew,
         float *LL, float *u, float *y, int *entrySignFlag, float lambda2,
         float *x, float *Y, int p, int g, int * zeroGroupFlag,
-        const int32_t *G, float *w){
+        const int32_t *G, const OverlapGroup *w){
 
     float twoNorm, temp, L=*LL, leftValue, rightValue;
     int i,j;
@@ -769,17 +777,17 @@ inline void gradientDescentStep(float *xnew, float *Ynew,
             if(zeroGroupFlag[i]){ /*this group is non-zero*/
 
                 twoNorm=0;
-                for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++){
+                for(j=w[i].start ; j<= w[i].end; j++){
                     Ynew[j]= Y[j] + x[ (int) G[j] ] / L;
 
                     twoNorm+=Ynew[j]*Ynew[j];
                 }
                 twoNorm=sqrt(twoNorm);
 
-                if (twoNorm > lambda2 * w[3*i+2] ){
-                    temp=lambda2 * w[3*i+2] / twoNorm;
+                if (twoNorm > lambda2 * w[i].weight ){
+                    temp=lambda2 * w[i].weight / twoNorm;
 
-                    for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++)
+                    for(j=w[i].start ; j<= w[i].end; j++)
                         Ynew[j]*=temp;
                 }
             }
@@ -791,7 +799,7 @@ inline void gradientDescentStep(float *xnew, float *Ynew,
          *void xFromY(float *x, float *y,
          *            float *u, float *Y,
          *            int p, int g, int *zeroGroupFlag,
-         *            const int32_t *G, float *w)
+         *            const int32_t *G, const OverlapGroup *w)
          */
         xFromY(xnew, y, u, Ynew, p, g, zeroGroupFlag, G, w);
 
@@ -809,7 +817,7 @@ inline void gradientDescentStep(float *xnew, float *Ynew,
         for(i=0;i<g;i++){
             if(zeroGroupFlag[i]){ /*this group is non-zero*/
 
-                for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++){
+                for(j=w[i].start ; j<= w[i].end; j++){
                     temp=Ynew[j]-Y[j];
 
                     rightValue+=temp * temp;
@@ -870,7 +878,7 @@ inline void gradientDescentStep(float *xnew, float *Ynew,
 // they might, and an olsg solve ran ~6% slower.
 inline void overlapping_agd_body(float *x, float *gap, float *penalty2,
         float *v, int p, int g, float lambda1, float lambda2,
-        float *w, const int32_t *G, float *Y, int maxIter, int flag, float tol,
+        const OverlapGroup *w, const int32_t *G, float *Y, int maxIter, int flag, float tol,
         int YSize, float *__restrict u, float *__restrict y, float *__restrict xnew, float *__restrict Ynew, float *__restrict xS, float *__restrict YS, float *__restrict Yp, int *__restrict zeroGroupFlag, int *__restrict entrySignFlag){
 
     int pp, gg;
@@ -911,7 +919,7 @@ inline void overlapping_agd_body(float *x, float *gap, float *penalty2,
             /*compute the two norm of the group*/
             twoNorm=0;
 
-            for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++){
+            for(j=w[i].start ; j<= w[i].end; j++){
 
                 if (! u[ (int) G[j] ] )
                     Y[j]=0;
@@ -920,15 +928,15 @@ inline void overlapping_agd_body(float *x, float *gap, float *penalty2,
             }
             twoNorm=sqrt(twoNorm);
 
-            if (twoNorm > lambda2 * w[3*i+2] ){
-                temp=lambda2 * w[3*i+2] / twoNorm;
+            if (twoNorm > lambda2 * w[i].weight ){
+                temp=lambda2 * w[i].weight / twoNorm;
 
-                for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++)
+                for(j=w[i].start ; j<= w[i].end; j++)
                     Y[j]*=temp;
             }
         }
         else{ /*this group is zero*/
-            for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++)
+            for(j=w[i].start ; j<= w[i].end; j++)
                 Y[j]=0;
         }
     }
@@ -966,7 +974,7 @@ inline void overlapping_agd_body(float *x, float *gap, float *penalty2,
      * gradientDescentStep(float *xnew, float *Ynew,
         float *LL, float *u, float *y, int *entrySignFlag, float lambda2,
         float *x, float *Y, int p, int g, int * zeroGroupFlag,
-        const int32_t *G, float *w)
+        const int32_t *G, const OverlapGroup *w)
      */
 
     gradientDescentStep(xnew, Ynew,
@@ -1025,7 +1033,7 @@ inline void overlapping_agd_body(float *x, float *gap, float *penalty2,
             for(i=0;i<g;i++){
                 if(zeroGroupFlag[i]){ /*this group is non-zero*/
 
-                    for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++){
+                    for(j=w[i].start ; j<= w[i].end; j++){
 
                         YS[j]=Y[j] + beta * (Y[j]-Yp[j]);
 
@@ -1049,7 +1057,7 @@ inline void overlapping_agd_body(float *x, float *gap, float *penalty2,
                 if(zeroGroupFlag[i]){ /*this group is non-zero*/
 
                     twoNorm=0;
-                    for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++){
+                    for(j=w[i].start ; j<= w[i].end; j++){
 
                         Ynew[j]= YS[j] + xS[ (int) G[j] ] / L;
 
@@ -1057,10 +1065,10 @@ inline void overlapping_agd_body(float *x, float *gap, float *penalty2,
                     }
                     twoNorm=sqrt(twoNorm);
 
-                    if (twoNorm > lambda2 * w[3*i+2] ){
-                        temp=lambda2 * w[3*i+2] / twoNorm;
+                    if (twoNorm > lambda2 * w[i].weight ){
+                        temp=lambda2 * w[i].weight / twoNorm;
 
-                        for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++)
+                        for(j=w[i].start ; j<= w[i].end; j++)
                             Ynew[j]*=temp;
                     }
                 }
@@ -1072,7 +1080,7 @@ inline void overlapping_agd_body(float *x, float *gap, float *penalty2,
              *void xFromY(float *x, float *y,
              *            float *u, float *Y,
              *            int p, int g, int *zeroGroupFlag,
-             *            const int32_t *G, float *w)
+             *            const int32_t *G, const OverlapGroup *w)
              */
 
             xFromY(xnew, y, u, Ynew, p, g, zeroGroupFlag, G, w);
@@ -1091,7 +1099,7 @@ inline void overlapping_agd_body(float *x, float *gap, float *penalty2,
             for(i=0;i<g;i++){
                 if(zeroGroupFlag[i]){ /*this group is non-zero*/
 
-                    for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++){
+                    for(j=w[i].start ; j<= w[i].end; j++){
                         temp=Ynew[j]-YS[j];
 
                         rightValue+=temp * temp;
@@ -1140,7 +1148,7 @@ inline void overlapping_agd_body(float *x, float *gap, float *penalty2,
          *
          * void dualityGap(float *gap, float *penalty2,
          *               float *x, float *Y, int g, int *zeroGroupFlag,
-         *               const int32_t *G, float *w, float lambda2)
+         *               const int32_t *G, const OverlapGroup *w, float lambda2)
          *
          */
         dualityGap(gap, penalty2,
@@ -1213,7 +1221,7 @@ inline void overlapping_agd_body(float *x, float *gap, float *penalty2,
              *void YFromx(float *Y,
              *            float *xnew, float *Ynew,
              *            float lambda2, int g, int *zeroGroupFlag,
-             *            const int32_t *G, float *w)
+             *            const int32_t *G, const OverlapGroup *w)
              */
             YFromx(YS, xnew, Ynew, lambda2, g, zeroGroupFlag, G, w);
 
@@ -1222,7 +1230,7 @@ inline void overlapping_agd_body(float *x, float *gap, float *penalty2,
              *void xFromY(float *x, float *y,
              *            float *u, float *Y,
              *            int p, int g, int *zeroGroupFlag,
-             *            const int32_t *G, float *w)
+             *            const int32_t *G, const OverlapGroup *w)
              *
              */
             xFromY(xS, y, u, YS, p, g, zeroGroupFlag, G, w);
@@ -1231,7 +1239,7 @@ inline void overlapping_agd_body(float *x, float *gap, float *penalty2,
              *
              * void dualityGap(float *gap, float *penalty2,
              *               float *x, float *Y, int g, int *zeroGroupFlag,
-             *               const int32_t *G, float *w, float lambda2)
+             *               const int32_t *G, const OverlapGroup *w, float lambda2)
              *
              */
 
@@ -1283,7 +1291,7 @@ inline void overlapping_agd_body(float *x, float *gap, float *penalty2,
                      * gradientDescentStep(float *xnew, float *Ynew,
                      * float *LL, float *u, float *y, int *entrySignFlag, float lambda2,
                      * float *x, float *Y, int p, int g, int * zeroGroupFlag,
-                     * const int32_t *G, float *w)
+                     * const int32_t *G, const OverlapGroup *w)
                      */
                     gradientDescentStep(x, Y,
                             &L, u, y, entrySignFlag,lambda2,
@@ -1321,12 +1329,12 @@ inline void overlapping_agd_body(float *x, float *gap, float *penalty2,
         if (zeroGroupFlag[i]==0)
             penalty2[4]=penalty2[4]+1;
         else{
-            for(j=(int) w[3*i] ; j<= (int) w[3*i +1]; j++){
+            for(j=w[i].start ; j<= w[i].end; j++){
                 if (x[ (int) G[j] ] !=0)
                     break;
             }
 
-            if (j>(int) w[3*i +1])
+            if (j>w[i].end)
                 penalty2[4]=penalty2[4]+1;
         }
     }
@@ -1346,8 +1354,8 @@ inline void overlapping_agd_body(float *x, float *gap, float *penalty2,
 
 inline void overlapping_agd(float *x, float *gap, float *penalty2,
         float *v, int p, int g, float lambda1, float lambda2,
-        float *w, const int32_t *G, float *Y, int maxIter, int flag, float tol, OverlappingWorkspace<float>& ws){
-    int YSize=(int) w[3*(g-1) +1]+1;
+        const OverlapGroup *w, const int32_t *G, float *Y, int maxIter, int flag, float tol, OverlappingWorkspace<float>& ws){
+    int YSize=w[g-1].end+1;
     ws.u.resize(p);
     ws.y.resize(p);
     ws.xnew.resize(p);
@@ -1373,7 +1381,7 @@ inline void overlapping_agd(float *x, float *gap, float *penalty2,
 
 inline void overlapping(float *x, float *gap, float *penalty2,
         float *v, int p, int g, float lambda1, float lambda2,
-        float *w, const int32_t *G, float *Y, int maxIter, int flag, float tol, OverlappingWorkspace<float>& ws){
+        const OverlapGroup *w, const int32_t *G, float *Y, int maxIter, int flag, float tol, OverlappingWorkspace<float>& ws){
     switch(flag){
         case 0:
         case 1:

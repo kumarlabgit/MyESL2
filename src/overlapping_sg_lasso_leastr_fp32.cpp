@@ -115,8 +115,6 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const fm::FeatureMatrix& features,
   int opts_rFlag = 1;
   int opts_mFlag = 0;
   double opts_tol = 0.0001;
-  arma::fmat opts_ind = arma::conv_to<arma::fmat>::from(weights);
-  opts_ind.cols(0,1) = opts_ind.cols(0,1) - 1;
 
   //Set overlapping specific parameters to defaults
   int opts_maxIter2 = 100;
@@ -199,7 +197,7 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const fm::FeatureMatrix& features,
   const size_t m = A.rows();
   const size_t n = A.cols();
 
-  int groupNum = opts_ind.n_rows;
+  int groupNum = weights.n_rows;
 
   // Flatten weights for computeLambda2Max_flat (1-based indices, double from original weights)
   std::vector<double> weights_flat(groupNum * 3);
@@ -207,6 +205,14 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const fm::FeatureMatrix& features,
       weights_flat[r * 3 + 0] = weights(r, 0);
       weights_flat[r * 3 + 1] = weights(r, 1);
       weights_flat[r * 3 + 2] = weights(r, 2);
+  }
+
+  // Group table for overlapping(): 0-based start/end, float weight.
+  std::vector<OverlapGroup> groups(groupNum);
+  for (int r = 0; r < groupNum; ++r) {
+      groups[r].start  = static_cast<int32_t>(weights(r, 0)) - 1;
+      groups[r].end    = static_cast<int32_t>(weights(r, 1)) - 1;
+      groups[r].weight = static_cast<float>(weights(r, 2));
   }
 
   // ── Native flat-array implementation (float) ──────────────────────────────────
@@ -242,7 +248,7 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const fm::FeatureMatrix& features,
 	throw std::invalid_argument("\n z should be nonnegative!\n");
   }
 
-  if(opts_ind.n_cols != 3)
+  if(weights.n_cols != 3)
   {
 	throw std::invalid_argument("\n Check opts_ind, expected 3 cols\n");
   }
@@ -316,7 +322,6 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const fm::FeatureMatrix& features,
   std::vector<double> ValueL(opts_maxIter);
   std::vector<double> funVal(opts_maxIter);
 
-  opts_ind = opts_ind.t();
   // overlapping()'s scratch, reused by every call in this solve.
   OverlappingWorkspace<float> ows;
 
@@ -345,7 +350,7 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const fm::FeatureMatrix& features,
 		  for(int i = 1; i <= 100; i = i + 1)
 		  {
 			for (size_t j = 0; j < n; j++) x[j] = s[j] - g_pre[j] * invL;
-			overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, (float)(lambda1/L), (float)(l2_high/L), opts_ind.memptr(), field.data(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2, ows);
+			overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, (float)(lambda1/L), (float)(l2_high/L), groups.data(), field.data(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2, ows);
 			float max_abs_x = 0;
 			for (size_t j = 0; j < (size_t)n; j++) { float ax = std::abs(x[j]); if (ax > max_abs_x) max_abs_x = ax; }
 			if (max_abs_x == 0)
@@ -362,7 +367,7 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const fm::FeatureMatrix& features,
 		  {
 			l2_target = (l2_high + l2_low) / 2.0;
 			for (size_t j = 0; j < n; j++) x[j] = s[j] - g_pre[j] * invL;
-			overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, (float)(lambda1/L), (float)(l2_target/L), opts_ind.memptr(), field.data(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2, ows);
+			overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, (float)(lambda1/L), (float)(l2_target/L), groups.data(), field.data(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2, ows);
 			float max_abs_x = 0;
 			for (size_t j = 0; j < (size_t)n; j++) { float ax = std::abs(x[j]); if (ax > max_abs_x) max_abs_x = ax; }
 			if (max_abs_x == 0)
@@ -396,7 +401,7 @@ arma::fvec& OLSGLassoLeastRFP32::Train(const fm::FeatureMatrix& features,
       // before it first writes x.
       for (size_t i = 0; i < n; i++) x[i] = s[i] - g_pre[i] * invL;
 
-      overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, (float)(lambda1/L), (float)(lambda2/L), opts_ind.memptr(), field.data(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2, ows);
+      overlapping(x.data(), gap, penalty2, x.data(), n, groupNum, (float)(lambda1/L), (float)(lambda2/L), groups.data(), field.data(), Y.data(), opts_maxIter2, opts_flag2, (float)opts_tol2, ows);
 
       // ||x - s||^2 accumulated in one pass, without storing x - s
       double xs_sq = 0;
