@@ -37,55 +37,83 @@ static HypCounts count_hyp_samples(const fs::path& hyp_path)
     return count;
 }
 
-// Parse list file → ordered vector of (stem, original_path) pairs.
-// Only keeps stems present in the sizes map.
-static std::vector<std::pair<std::string, fs::path>>
-read_ordered_stems(const fs::path& list_path,
-                   const std::map<std::string, uint64_t>& sizes)
+using StemEntry = std::pair<std::string, fs::path>;   // (stem, original path)
+
+// The list file: its genes (input files) once each, in first-appearance order,
+// and its lines, each a group of genes. Only genes present in `sizes` are kept.
+// Adaptive ranks and chooses genes; the lists it writes keep the lines, cut
+// down to the chosen genes, so an overlapping list keeps its groups.
+struct ListLayout {
+    std::vector<StemEntry>                genes;
+    std::vector<std::vector<std::string>> lines;      // stems of each line
+    std::unordered_map<std::string, fs::path> path_of;
+    uint64_t references = 0;                          // gene entries over all lines
+};
+
+static ListLayout read_list_layout(const fs::path& list_path,
+                                   const std::map<std::string, uint64_t>& sizes)
 {
     std::ifstream f(list_path);
     if (!f) throw std::runtime_error("adaptive_train: cannot open list file: " + list_path.string());
 
     fs::path list_dir = list_path.parent_path();
-    std::vector<std::pair<std::string, fs::path>> result;
-    std::unordered_map<std::string, bool> seen;
-
+    ListLayout layout;
     std::string line;
     while (std::getline(f, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
 
-        // Take the first token of the comma-split as the stem source
+        std::vector<std::string> stems;
         std::stringstream ss(line);
         std::string token;
-        if (!std::getline(ss, token, ',')) continue;
+        while (std::getline(ss, token, ',')) {
+            while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) token.erase(token.begin());
+            while (!token.empty() && (token.back() == ' ' || token.back() == '\t' || token.back() == '\r')) token.pop_back();
+            if (token.empty()) continue;
 
-        // trim
-        while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) token.erase(token.begin());
-        while (!token.empty() && (token.back() == ' ' || token.back() == '\t' || token.back() == '\r')) token.pop_back();
-        if (token.empty()) continue;
-
-        for (char& c : token) if (c == '\\') c = '/';
-        fs::path p = list_dir / token;
-        std::string stem = p.stem().string();
-
-        if (seen.count(stem)) continue;
-        seen[stem] = true;
-
-        if (sizes.count(stem))
-            result.emplace_back(stem, p);
+            for (char& c : token) if (c == '\\') c = '/';
+            fs::path p = list_dir / token;
+            // input_stem, as encode names genes: "x.vcf.gz" is gene "x".
+            std::string stem = pipeline_utils::input_stem(p);
+            if (!sizes.count(stem)) continue;
+            if (layout.path_of.emplace(stem, p).second) layout.genes.emplace_back(stem, p);
+            stems.push_back(std::move(stem));
+        }
+        layout.references += stems.size();
+        if (!stems.empty()) layout.lines.push_back(std::move(stems));
     }
-    return result;
+    return layout;
 }
 
-// Write list file: one original path per line
-static void write_list_file(const fs::path& out_path,
-                             const std::vector<std::pair<std::string, fs::path>>& stems)
+// Write a list file holding `genes`: the list's lines cut down to them, empty
+// ones dropped, in the order of each line's first gene in `genes`. A list with
+// one file per line gives `genes` one per line, in their order.
+static void write_list_file(const fs::path& out_path, const ListLayout& layout,
+                            const std::vector<StemEntry>& genes)
 {
+    std::unordered_map<std::string, size_t> rank;
+    for (size_t k = 0; k < genes.size(); ++k) rank.emplace(genes[k].first, k);
+    std::vector<std::pair<size_t, std::vector<std::string>>> kept;   // (first rank, stems)
+    for (const auto& line : layout.lines) {
+        std::vector<std::string> cut;
+        size_t first = SIZE_MAX;
+        for (const auto& stem : line)
+            if (auto r = rank.find(stem); r != rank.end()) {
+                cut.push_back(stem);
+                first = std::min(first, r->second);
+            }
+        if (!cut.empty()) kept.emplace_back(first, std::move(cut));
+    }
+    std::stable_sort(kept.begin(), kept.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+
     std::ofstream f(out_path);
     if (!f) throw std::runtime_error("adaptive_train: cannot write list file: " + out_path.string());
-    for (auto& [stem, path] : stems)
-        f << path.string() << "\n";
+    for (const auto& [first, stems] : kept) {
+        for (size_t k = 0; k < stems.size(); ++k)
+            f << (k ? "," : "") << layout.path_of.at(stems[k]).string();
+        f << "\n";
+    }
 }
 
 // Parse tab-separated "stem\tscore" lines (no header), accumulate into map
@@ -140,7 +168,8 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
     // 3b. Read ordered stems from preprocess_config list file
     // ----------------------------------------------------------------
     auto pre_cfg = pipeline::read_preprocess_config(enc_opts.output_dir);
-    auto ordered = read_ordered_stems(pre_cfg.list_path, sizes);
+    const ListLayout layout = read_list_layout(pre_cfg.list_path, sizes);
+    auto ordered = layout.genes;
 
     if (ordered.empty())
         throw std::runtime_error("adaptive_sparsification: no genes with cached PFF found");
@@ -169,15 +198,19 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
     mem_run.fp64        = (enc_opts.precision == regression::Precision::FP64);
     mem_run.tabular     = (pre_cfg.datatype == "numeric" || pre_cfg.datatype == "vcf");
     const unsigned threads = pipeline_utils::resolve_threads(train_opts.threads);
-    // Chunk and combo lists name one file per line, so no column is in two
-    // groups: an overlap method's field has one entry per column.
-    mem_run.coef_vectors = memory_model::coef_vectors(train_opts.method, 1.0);
+    // An overlap method holds each column once per group (line) containing it;
+    // estimated from the list as gene entries per gene, as encode estimates it.
+    // The lists adaptive writes are the list's lines cut down, so a gene is in
+    // at most as many groups as there.
+    const double expansion = std::max(1.0, static_cast<double>(layout.references)
+                                           / static_cast<double>(std::max<size_t>(1, ordered.size())));
+    mem_run.coef_vectors = memory_model::coef_vectors(train_opts.method, expansion);
     mem_run.nfolds      = enc_opts.nfolds;
     {
         const std::string method = train_opts.method.empty()
             ? std::string("sg_lasso_logisticr") : train_opts.method;
         if (method != "none" && regression::method_uses_field(method)) {
-            mem_run.field_entries = 1.0;
+            mem_run.field_entries = expansion;
             const std::string m = regression::resolve_method_alias(method);
             mem_run.expanded_labels = (m == "ol_sg_lasso_logisticr" || m == "ol_sg_lasso_leastr");
         }
@@ -306,7 +339,6 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
         ? (enc_opts.max_mem - fixed - largest_alignment) / 2
         : 0;
 
-    using StemEntry = std::pair<std::string, fs::path>;
     std::vector<std::vector<StemEntry>> chunks;
 
     // Compute total cost to determine equal-sized chunks.
@@ -362,7 +394,7 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
 
             // Write list file
             fs::path combo_list = combo_dir / "aln.txt";
-            write_list_file(combo_list, combo_stems);
+            write_list_file(combo_list, layout, combo_stems);
 
             // Write preprocess_config pointing to combo list
             auto combo_pre = pre_cfg;
@@ -456,7 +488,7 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
             "adaptive_sparsification: no genes fit within max_mem budget after aggregation");
 
     fs::path final_list = adap_dir / "final_sublist.txt";
-    write_list_file(final_list, chosen_stems);
+    write_list_file(final_list, layout, chosen_stems);
     std::cout << "[adaptive] Final sublist: " << chosen_stems.size()
               << " genes, estimated " << fmt_mb(total_bytes) << "\n";
 

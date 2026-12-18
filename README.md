@@ -206,11 +206,13 @@ With `--nfolds`, each fold is normalized separately: the statistics come from th
 |--------|-------------|
 | `sg_lasso_logisticr` | Sparse Group Lasso, logistic regression |
 | `sg_lasso_leastr` | Sparse Group Lasso, least-squares |
-| `olsg_lasso_logisticr` | Overlapping SG Lasso (dual-variable), logistic regression (requires `--param field=<csv>`) |
-| `olsg_lasso_leastr` | Overlapping SG Lasso (dual-variable), least-squares (requires `--param field=<csv>`) |
+| `olsg_lasso_logisticr` | Overlapping SG Lasso (dual-variable), logistic regression |
+| `olsg_lasso_leastr` | Overlapping SG Lasso (dual-variable), least-squares |
 | `ol_sg_lasso_logisticr` | Overlapping SG Lasso (virtual-expansion), logistic regression |
 | `ol_sg_lasso_leastr` | Overlapping SG Lasso (virtual-expansion), least-squares |
 | `gl_logisticr` | Group Lasso, logistic regression |
+
+An overlapping alignment list (several comma-separated files on a line, or one file on several lines) works only with the four overlapping methods; the others are refused before encoding.
 
 **Common `--param` options:**
 
@@ -219,7 +221,7 @@ With `--nfolds`, each fold is normalized separately: the statistics come from th
 | `intercept=false` | Disable intercept term (default: enabled) |
 | `disableEC=1` | Disable equality constraints in SLEP solver |
 | `maxIter=N` | Maximum solver iterations |
-| `field=<path>` | Group-index CSV for overlapping methods |
+| `field=<path>` | Group-index CSV for overlapping methods. Rarely needed: an overlapping list (several files on a line) gets its field from encode, and a non-overlapping one runs each column as its own entry |
 
 #### Group penalty options
 
@@ -236,7 +238,7 @@ Each group's regularization is multiplied by a per-group weight derived from `--
 
 The feature matrix is either **dense**, 4 bytes per cell (8 with `--precision fp64`), or **packed**, 2 bits per cell. A cell's 2-bit code is looked up in a table of up to four values and decoded as the solver reads it. Packing applies to FASTA input (cells are 0 or 1) and to VCF input with at most three distinct nonzero genotype values: diploid and triploid data in any `--het-mode`. Numeric input is always dense.
 
-With the default `--matrix-storage auto`, a run is dense when its estimated peak memory fits `--max-mem`, and packed otherwise. Each lambda point solved at once holds its own working vectors, so when neither fits with every `--threads` thread, the grid runs as many points at once as fit, in whichever storage fits more, and says so (`Solver threads: 3 of 8, so the run fits --max-mem`). Only if neither fits on one thread does the run stop with `max_mem_exceeded`, or start `--adaptive-sparsification` when that is given; its chunks are then sized for packed storage, so far fewer genes are dropped. Each combo trains the 3×3 exploration grid on up to `--threads` solver threads, and its chunks are sized for that many threads' working memory, so the chunking, and with it the genes chosen, can change with `--threads`. Chunks hold whole genes, so a combo can still exceed its share; it then trains on fewer threads and says so. The final list is sized for one solver thread and trains on as many as fit, so threads are given up before genes. A gene too large to fit on its own is left out, and the run names it. Encode prints the estimate and the storage it chose (`Peak memory: … (packed matrix …)`, `Feature matrix storage: …`). The choice is made at every encode, so near the boundary drphylo clades, AIM iterations and adaptive combos can differ; pass `dense` or `packed` to fix it. FASTA encoding reads one whole alignment per thread. When long alignments would push that past `--max-mem`, encode uses fewer threads and says so, and it refuses before reading anything if even one alignment does not fit. With `--param disable_mc=1`, a run that does not fit warns instead of stopping and keeps every thread. The estimate covers encoding and training. An input's first conversion to its cache runs before the check: FASTA conversion holds a whole alignment per thread, and a VCF's holds every sample in the file, including samples the hypothesis does not select.
+With the default `--matrix-storage auto`, a run is dense when its estimated peak memory fits `--max-mem`, and packed otherwise. Each lambda point solved at once holds its own working vectors, so when neither fits with every `--threads` thread, the grid runs as many points at once as fit, in whichever storage fits more, and says so (`Solver threads: 3 of 8, so the run fits --max-mem`). Only if neither fits on one thread does the run stop with `max_mem_exceeded`, or start `--adaptive-sparsification` when that is given; its chunks are then sized for packed storage, so far fewer genes are dropped. Each combo trains the 3×3 exploration grid on up to `--threads` solver threads, and its chunks are sized for that many threads' working memory, so the chunking, and with it the genes chosen, can change with `--threads`. Chunks hold whole genes, so a combo can still exceed its share; it then trains on fewer threads and says so. The final list is sized for one solver thread and trains on as many as fit, so threads are given up before genes. A gene too large to fit on its own is left out, and the run names it. Adaptive ranks and chooses genes; with an overlapping list, every combo and the final run use the list's own lines cut down to the genes they hold, so the groups keep their overlap. Encode prints the estimate and the storage it chose (`Peak memory: … (packed matrix …)`, `Feature matrix storage: …`). The choice is made at every encode, so near the boundary drphylo clades, AIM iterations and adaptive combos can differ; pass `dense` or `packed` to fix it. FASTA encoding reads one whole alignment per thread. When long alignments would push that past `--max-mem`, encode uses fewer threads and says so, and it refuses before reading anything if even one alignment does not fit. With `--param disable_mc=1`, a run that does not fit warns instead of stopping and keeps every thread. The estimate covers encoding and training. An input's first conversion to its cache runs before the check: FASTA conversion holds a whole alignment per thread, and a VCF's holds every sample in the file, including samples the hypothesis does not select.
 
 On 97 samples × 2.47 million columns (2,000 DrPhylo genes, 8 threads), packed storage cut peak memory from 1.51 to 0.68 GiB and ran faster (1:55 vs 2:40), because the dense products are limited by memory bandwidth. On small matrices that fit in cache, packed products are 2–4× slower; `auto` keeps such runs dense.
 
