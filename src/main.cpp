@@ -736,6 +736,7 @@ int run_train(int argc, char* argv[]) {
     }
     if (train_opts.params.count("disable_mc") && train_opts.params.at("disable_mc") == "1")
         enc_opts.disable_mc = true;
+    pre_opts.max_mem = enc_opts.disable_mc ? 0 : enc_opts.max_mem;
 
     validate_matrix_storage(enc_opts.matrix_storage);
     if (enc_opts.feature_normalize == "auto")
@@ -1248,6 +1249,7 @@ int run_drphylo(int argc, char* argv[]) {
                                  "(they choose cross-validation folds)");
     if (train_opts_base.params.count("disable_mc") && train_opts_base.params.at("disable_mc") == "1")
         enc_opts_base.disable_mc = true;
+    pre_opts.max_mem = enc_opts_base.disable_mc ? 0 : enc_opts_base.max_mem;
     if (!min_groups_set) train_opts_base.min_groups = 3;
 
     // DrPhylo default lambda grid: 9x9 sweep matching original MyESL's
@@ -1689,6 +1691,7 @@ int run_aim(int argc, char* argv[]) {
                                  "(they choose cross-validation folds)");
     if (train_opts_base.params.count("disable_mc") && train_opts_base.params.at("disable_mc") == "1")
         enc_opts_base.disable_mc = true;
+    pre_opts.max_mem = enc_opts_base.disable_mc ? 0 : enc_opts_base.max_mem;
     if (!has_lambda) { train_opts_base.lambda_grid_specs[0]="0.1,0.9,0.1"; train_opts_base.lambda_grid_specs[1]="0.0001,0.0002,0.0001"; train_opts_base.lambda_grid_set=true; }
     if (!has_method) train_opts_base.method = "sg_lasso_logisticr";
 

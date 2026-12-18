@@ -3,8 +3,10 @@
 #include <armadillo>
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -454,26 +456,54 @@ inline bool err_blocks(const fs::path& err_path, const fs::path& src)
 // conv_fn(src_path, dst_path): the actual conversion; may throw.
 // Writes .err sidecar on failure. Prints [N/total] OK/FAIL per item.
 // Returns {converted, failed}. Queue must be non-empty.
+// With a budget (bytes, 0 = none), a file starts only while the costs of the
+// files converting fit it, in queue order; a file that does not fit on its own
+// converts alone.
 template<typename ConvFn>
 inline std::pair<int,int> run_parallel_conversions(
     std::queue<fs::path> queue,       // pass by value (move at call site)
     const fs::path& cache_dir,
     const std::string& cache_ext,     // ".pff", ".pnf" or ".vnf"
     unsigned int num_threads,
-    ConvFn conv_fn)
+    ConvFn conv_fn,
+    uint64_t budget = 0,
+    const std::function<uint64_t(const fs::path&)>& cost = {})
 {
     int converted = 0, failed = 0;
     const int total = static_cast<int>(queue.size());
     if (total == 0) return {0, 0};
 
     std::mutex queue_mutex, print_mutex;
+    std::condition_variable room;
+    uint64_t in_flight = 0;            // cost of the files converting
+    bool     said_waiting = false;
+    auto cost_of = [&](const fs::path& p) { return (budget && cost) ? cost(p) : uint64_t(0); };
 
     auto worker = [&]() {
         while (true) {
             fs::path src;
-            { std::lock_guard<std::mutex> lk(queue_mutex);
+            uint64_t src_cost = 0;
+            { std::unique_lock<std::mutex> lk(queue_mutex);
+              auto fits = [&] {
+                  return queue.empty() || in_flight == 0
+                      || in_flight + cost_of(queue.front()) <= budget;
+              };
+              if (!fits()) {
+                  if (!said_waiting) {
+                      said_waiting = true;
+                      std::lock_guard<std::mutex> plk(print_mutex);
+                      std::cout << "  Converting fewer files at once, so they fit --max-mem\n";
+                  }
+                  room.wait(lk, fits);
+              }
               if (queue.empty()) break;
-              src = queue.front(); queue.pop(); }
+              src = queue.front(); queue.pop();
+              src_cost = cost_of(src);
+              in_flight += src_cost; }
+            struct Release {   // whether the conversion succeeds or throws
+                std::mutex& m; std::condition_variable& cv; uint64_t& in_flight; uint64_t c;
+                ~Release() { { std::lock_guard<std::mutex> lk(m); in_flight -= c; } cv.notify_all(); }
+            } release{queue_mutex, room, in_flight, src_cost};
             // input_stem, not stem(): callers locate these files by input_stem, so
             // a .vcf.gz source must land on "sample.vnf", not "sample.vcf.vnf".
             fs::path dst = cache_dir / (input_stem(src) + cache_ext);

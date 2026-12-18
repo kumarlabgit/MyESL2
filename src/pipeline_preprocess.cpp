@@ -324,12 +324,25 @@ std::vector<fs::path> preprocess(const PreprocessOptions& opts)
 
         if (total_to_convert > 0) {
             auto t0 = std::chrono::steady_clock::now();
+            // A conversion holds the whole alignment, about its file's size
+            // (85 MB of FASTA peaked 83 MB above a warm-cache run).
+            uint64_t budget = 0;
+            if (resolved.max_mem > 0) {
+                const uint64_t rss = pipeline_utils::current_rss_bytes();
+                budget = resolved.max_mem > rss ? resolved.max_mem - rss : 1;
+            }
             auto [c, f] = pipeline_utils::run_parallel_conversions(
                 std::move(convert_queue), resolved.cache_dir, ".pff",
                 resolved.num_threads,
                 [&](const fs::path& src, const fs::path& dst) {
                     fasta::fasta_to_pff(src, dst, resolved.orientation,
                                         resolved.datatype, allowed_chars);
+                },
+                budget,
+                [](const fs::path& src) {
+                    std::error_code ec;
+                    const uint64_t size = fs::file_size(src, ec);
+                    return ec ? uint64_t(0) : size;
                 });
             conv_converted += c; conv_failed += f;
             double elapsed = std::chrono::duration<double>(

@@ -16,6 +16,10 @@ struct PreprocessOptions {
     pff::Orientation orientation  = pff::Orientation::COLUMN_MAJOR;
     std::string  datatype         = "universal";
     unsigned int num_threads      = 0;   // 0 → pipeline_utils::available_cores()
+    // --max-mem for the first conversion of FASTA inputs to .pff, which runs
+    // before encode's check: alignments convert at once only while their sizes
+    // fit (0 = no bound, as with --param disable_mc=1). Not persisted.
+    uint64_t     max_mem          = 0;
     int          min_minor        = 2;
     bool         use_dlt          = false;
     // VCF genotype encoding (datatype == "vcf"): "dosage" | "presence" | "alt-dominant".
