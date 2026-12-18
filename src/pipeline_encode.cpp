@@ -188,6 +188,16 @@ EncodeResult encode(const EncodeOptions& opts)
         }
         for (auto& [s, c] : stem_group_count) if (c > 1) { is_overlapping = true; break; }
     }
+    // Only the overlap methods map a group's entries to columns through the
+    // field; the others read the group table as column ranges, which an
+    // overlapping list's table is not, and would index past the matrix.
+    if (is_overlapping && !opts.method.empty() && opts.method != "none"
+        && !regression::method_uses_field(opts.method))
+        throw std::runtime_error(
+            "--method " + opts.method + " cannot use this alignment list: it puts several "
+            "files on one line or one file on several lines, which only the overlap methods "
+            "support (ol_sg_lasso_logisticr, ol_sg_lasso_leastr, olsg_lasso_logisticr, "
+            "olsg_lasso_leastr)");
     // Written below by this run when it is overlapping; one an earlier run into
     // this directory left would describe other inputs.
     if (!is_overlapping) {
