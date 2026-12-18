@@ -167,7 +167,7 @@ void write_svg(const GenePredictionsTable& table,
 
     // --- 2. Sort rows ---
     // Normal grid: neg ascending by pred, then pos descending by pred.
-    // M-grid (DrPhylo): only positives, sorted ascending by SCP (= expit(pred),
+    // M-grid (DrPhylo): only positives, sorted ascending by SPP (= expit(pred),
     // which is monotonic in pred — so sorting by pred ascending suffices).
     std::vector<size_t> row_order;
     {
@@ -180,7 +180,7 @@ void write_svg(const GenePredictionsTable& table,
             else if (!opts.m_grid) pos_rows.push_back({pred, i}); // resp==0 (alignment-only) excluded from m-grid
         }
         if (opts.m_grid) {
-            std::sort(pos_rows.begin(), pos_rows.end()); // asc by pred == asc by SCP
+            std::sort(pos_rows.begin(), pos_rows.end()); // asc by pred == asc by SPP
         } else {
             std::sort(neg_rows.begin(), neg_rows.end()); // asc
             for (auto& [_, i] : neg_rows) row_order.push_back(i);
@@ -244,13 +244,13 @@ void write_svg(const GenePredictionsTable& table,
     for (auto& h : gene_col_headers)
         col_headers.push_back(h);
 
-    // Row labels: compress the species ID first, then append the per-row SPP
-    // value in parentheses. SPP is the per-class normalized score (matching
-    // write_sps_spp_file in pipeline_evaluate.cpp), not the raw expit. This
+    // Row labels: compress the species ID first, then append the per-row SCP
+    // value in parentheses. SCP is the per-class normalized score (matching
+    // write_sps_spp_file in pipeline_evaluate.cpp), not the raw expit (SPP). This
     // keeps the SVG row labels visually aligned with MyESL's m-grid PNG output.
     // Per-class normalization is computed over ALL species (not just visible
     // post-truncation rows) to match write_sps_spp_file and MyESL's
-    // gene_contribution_visualizer.py — otherwise the SVG's SPP values drift
+    // gene_contribution_visualizer.py — otherwise the SVG's SCP values drift
     // when species-limit truncates the row that defines max_ep_pos.
     auto expit = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
     double max_ep_pos = 0.5, min_ep_neg = 0.5;
@@ -268,11 +268,11 @@ void write_svg(const GenePredictionsTable& table,
     for (size_t ri = 0; ri < Ndisp; ++ri) {
         size_t idx = row_order[ri];
         double ep = expit(table.predictions[idx]);
-        double spp = table.responses[idx] < 0.0 ? (0.5 - ep) / norm_neg
+        double scp = table.responses[idx] < 0.0 ? (0.5 - ep) / norm_neg
                                                 : (ep - 0.5) / norm_pos;
-        if (spp < 0.0) spp = 0.0;
+        if (scp < 0.0) scp = 0.0;
         char buf[16];
-        std::snprintf(buf, sizeof(buf), " (%.2f)", spp);
+        std::snprintf(buf, sizeof(buf), " (%.2f)", scp);
         row_labels[ri] += buf;
     }
 

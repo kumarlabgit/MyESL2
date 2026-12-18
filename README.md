@@ -329,7 +329,7 @@ If the model was trained with `--feature-normalize`, `evaluate` automatically lo
 **Outputs** (all written next to `<output_file>` in the same directory):
 - `<output_file>` — TSV with columns: `SequenceID`, `PredictedValue`, and (only when `--hypothesis` is supplied) `TrueValue`
 - `eval_gene_predictions.txt` — Per-sample per-gene scores used by `drphylo` and `aim`
-- `eval_SPS_SPP.txt` — Species-level prediction summary
+- `eval_SPS_SPP.txt` — Species-level prediction summary: `SPS` is the model's prediction, `SPP` its logistic transform `1/(1+e^-SPS)`, and `SCP` the SPP rescaled within each class so the most confident species scores 1 (`(SPP-0.5)/(max SPP-0.5)` for positives, mirrored for negatives). A misclassified species reports an SCP of 0. Unlabelled species are scaled as positives
 - `<basename>.svg` — Heatmap visualization of per-gene contributions (auto-generated unless `--no-visualize`)
 - `process_log.txt` — Run metadata; includes classification metrics when `--hypothesis` was supplied
 

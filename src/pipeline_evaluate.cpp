@@ -104,10 +104,15 @@ static void write_sps_spp_file(
     const std::vector<double>& preds,      // linear prediction (intercept already added)
     const std::vector<double>& responses)  // 0 if unlabelled
 {
+    // SPS is the linear prediction, SPP its logistic transform expit(SPS), and
+    // SCP the SPP rescaled per class so the most confident species of each class
+    // scores 1: (SPP - 0.5) / (max SPP - 0.5) for positives, and the mirror image
+    // for negatives. A misclassified species would score below 0; it reports 0.
+    // Unlabelled species (response 0) are scaled as positives.
     auto expit = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
     // A NaN prediction means the model could not score that species. Such rows
     // report N/A and are kept out of the normalisation scan, so one unscoreable
-    // species cannot rescale every other species' SPP.
+    // species cannot rescale every other species' SCP.
     double max_ep_pos = 0.5, min_ep_neg = 0.5;
     for (size_t i = 0; i < seq_ids.size(); ++i) {
         if (std::isnan(preds[i])) continue;
@@ -124,12 +129,11 @@ static void write_sps_spp_file(
             sf << seq_ids[i] << '\t' << responses[i] << "\tN/A\tN/A\tN/A\n";
             continue;
         }
-        double ep  = expit(preds[i]);
-        double spp = responses[i] > 0.0 ? (ep - 0.5) / norm_pos
-                   : responses[i] < 0.0 ? (0.5 - ep) / norm_neg
-                   : (ep - 0.5) / norm_pos;
-        if (spp < 0.0) spp = 0.0;
-        sf << seq_ids[i] << '\t' << responses[i] << '\t' << preds[i] << '\t' << spp << '\t' << ep << '\n';
+        double spp = expit(preds[i]);
+        double scp = responses[i] < 0.0 ? (0.5 - spp) / norm_neg
+                                        : (spp - 0.5) / norm_pos;
+        if (scp < 0.0) scp = 0.0;
+        sf << seq_ids[i] << '\t' << responses[i] << '\t' << preds[i] << '\t' << spp << '\t' << scp << '\n';
     }
 }
 
@@ -1186,7 +1190,7 @@ EvaluateResult evaluate(const EvaluateOptions& opts)
             for (auto& [sp, sum] : species_sums) {
                 sps_ids.push_back(sp);
                 // NaN marks "no prediction"; write_sps_spp_file renders it as N/A
-                // and leaves it out of the SPP normalisation scan.
+                // and leaves it out of the SCP normalisation scan.
                 sps_preds.push_back(scoreable.count(sp)
                                     ? intercept_val + sum
                                     : std::numeric_limits<double>::quiet_NaN());
