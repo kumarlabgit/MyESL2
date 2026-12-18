@@ -54,6 +54,9 @@ struct VcfConvertOptions {
  * applied downstream in encode(), where the hypothesis file has already
  * restricted the sample set.
  *
+ * The file is read twice, for the feature labels and then for the values, so
+ * memory holds the labels and one write block rather than every genotype.
+ *
  * @param input  Path to the .vcf or .vcf.gz file
  * @param output Destination .vnf path
  * @param opts   Genotype-encoding options

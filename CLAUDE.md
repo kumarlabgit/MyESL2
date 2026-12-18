@@ -109,8 +109,10 @@ Architecture: VCF reuses the **numeric** (float-matrix) path, not the FASTA path
   dosage rule, and writes a `.vnf` cache.
 - `.vnf` uses the **PNF on-disk layout** (`include/pnf_format.hpp`) so
   `numeric::read_pnf_metadata` / `read_pnf_data` are reused verbatim; the
-  distinct extension only prevents cache collisions with `.pnf`. Both formats
-  are written through the shared `numeric::write_pnf()`.
+  distinct extension only prevents cache collisions with `.pnf`. Tabular input
+  is written by `numeric::write_pnf()`. VCF is read twice: pass 1 collects the
+  labels for the header, pass 2 streams each column to `numeric::PnfColumnWriter`,
+  so conversion holds the labels and a 16 MiB block, never the genotype matrix.
 - `pipeline_encode.cpp` — the numeric branch condition is
   `datatype == "numeric" || datatype == "vcf"`; VCF adds an allele-column filter
   (carrier counts, monomorphic sites, `--drop-major-allele`) that runs *after*

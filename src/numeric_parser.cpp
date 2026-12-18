@@ -1,5 +1,6 @@
 #include "numeric_parser.hpp"
 #include "pipeline_utils.hpp"
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -101,35 +102,79 @@ void write_pnf(
         throw std::runtime_error("Write failed for: " + output.string());
 }
 
-void write_pnf_columns(
+PnfColumnWriter::PnfColumnWriter(
     const std::filesystem::path& output,
     const std::vector<std::string>& seq_ids,
     const std::vector<std::string>& feature_labels,
-    const std::vector<std::vector<float>>& columns,
     const std::string& source_path,
     const std::string& het_mode)
+    : output_(output),
+      out_(open_pnf(output, seq_ids, feature_labels, source_path, het_mode)),
+      num_seqs_(seq_ids.size()),
+      num_features_(feature_labels.size())
 {
-    const size_t S = seq_ids.size(), F = feature_labels.size();
-    if (columns.size() != F)
-        throw std::runtime_error(
-            "write_pnf: " + std::to_string(columns.size()) + " columns but " +
-            std::to_string(F) + " labels for " + output.string());
-    for (const auto& c : columns)
-        if (c.size() != S)
-            throw std::runtime_error(
-                "write_pnf: a column has " + std::to_string(c.size()) + " values but " +
-                std::to_string(S) + " were expected for " + output.string());
+    const std::streamoff pos = out_.tellp();
+    if (!out_ || pos < 0)
+        throw std::runtime_error("Write failed for: " + output_.string());
+    data_offset_ = static_cast<uint64_t>(pos);
 
-    std::ofstream out = open_pnf(output, seq_ids, feature_labels, source_path, het_mode);
-    std::vector<float> row(F);
-    for (size_t s = 0; s < S && out; ++s) {
-        for (size_t j = 0; j < F; ++j) row[j] = columns[j][s];
-        out.write(reinterpret_cast<const char*>(row.data()),
-                  static_cast<std::streamsize>(F * sizeof(float)));
+    // Extend the file to one byte short of its full length. Every block write
+    // then seeks inside the file, and only the last one completes it, so an
+    // interrupted conversion still reads as truncated.
+    const uint64_t body = static_cast<uint64_t>(num_seqs_) * num_features_ * sizeof(float);
+    if (body > 0) {
+        out_.seekp(static_cast<std::streamoff>(data_offset_ + body - 2));
+        out_.put('\0');
+        if (!out_)
+            throw std::runtime_error("Write failed for: " + output_.string());
     }
 
-    if (!out)
-        throw std::runtime_error("Write failed for: " + output.string());
+    constexpr size_t kBufferBytes = size_t{16} << 20;
+    if (num_seqs_ > 0)
+        block_ = std::clamp<size_t>(kBufferBytes / sizeof(float) / num_seqs_,
+                                    1, std::max<size_t>(num_features_, 1));
+    buf_.resize(num_seqs_ * block_);
+}
+
+void PnfColumnWriter::add(const std::vector<float>& column) {
+    if (added_ == num_features_)
+        throw std::runtime_error(
+            "write_pnf: more than " + std::to_string(num_features_) +
+            " columns for " + output_.string());
+    if (column.size() != num_seqs_)
+        throw std::runtime_error(
+            "write_pnf: a column has " + std::to_string(column.size()) + " values but " +
+            std::to_string(num_seqs_) + " were expected for " + output_.string());
+    for (size_t s = 0; s < num_seqs_; ++s)
+        buf_[s * block_ + buffered_] = column[s];
+    ++added_;
+    if (++buffered_ == block_) flush();
+}
+
+// Writes the buffered columns into each sequence's row: one contiguous run per
+// sequence, starting at column added_ - buffered_.
+void PnfColumnWriter::flush() {
+    const uint64_t first = added_ - buffered_;
+    for (size_t s = 0; s < num_seqs_ && out_; ++s) {
+        const uint64_t cell = static_cast<uint64_t>(s) * num_features_ + first;
+        out_.seekp(static_cast<std::streamoff>(data_offset_ + cell * sizeof(float)));
+        out_.write(reinterpret_cast<const char*>(buf_.data() + s * block_),
+                   static_cast<std::streamsize>(buffered_ * sizeof(float)));
+    }
+    if (!out_)
+        throw std::runtime_error("Write failed for: " + output_.string());
+    buffered_ = 0;
+}
+
+void PnfColumnWriter::finish() {
+    if (added_ != num_features_)
+        throw std::runtime_error(
+            "write_pnf: " + std::to_string(added_) + " columns but " +
+            std::to_string(num_features_) + " labels for " + output_.string());
+    if (buffered_ > 0) flush();
+    out_.close();
+    if (!out_)
+        throw std::runtime_error("Write failed for: " + output_.string());
 }
 
 void tabular_to_pnf(

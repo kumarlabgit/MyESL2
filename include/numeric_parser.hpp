@@ -1,7 +1,9 @@
 #pragma once
 
 #include "pnf_format.hpp"
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -25,8 +27,9 @@ void tabular_to_pnf(
 /**
  * @brief Write a PNF-layout cache file (text metadata header + row-major float payload).
  *
- * Shared by tabular_to_pnf() and the VCF converter (vcf::vcf_to_vnf), which emit
- * the same on-disk layout under different extensions. See pnf_format.hpp.
+ * Used by tabular_to_pnf(). The VCF converter (vcf::vcf_to_vnf) writes the same
+ * on-disk layout under a different extension through PnfColumnWriter. See
+ * pnf_format.hpp.
  *
  * @param output          Destination path (.pnf or .vnf)
  * @param seq_ids         Sample/species names, one per row
@@ -45,18 +48,43 @@ void write_pnf(
     const std::string& het_mode = "");
 
 /**
- * As write_pnf(), from column-major data (columns[j][s]: feature j, sample s).
- * Rows are written one at a time, so no row-major copy of the data is held.
+ * @brief Writes a PNF-layout cache one feature column at a time.
  *
- * @throws std::runtime_error on I/O failure or size mismatch
+ * The constructor writes the header, so the labels can be freed once it
+ * returns. Columns are buffered in blocks of about 16 MiB and written into the
+ * row-major payload in place, so memory does not grow with the feature count.
+ * The file reaches its full length only with the last write: a conversion
+ * interrupted earlier leaves a file read_pnf_metadata() rejects as truncated.
  */
-void write_pnf_columns(
-    const std::filesystem::path& output,
-    const std::vector<std::string>& seq_ids,
-    const std::vector<std::string>& feature_labels,
-    const std::vector<std::vector<float>>& columns,
-    const std::string& source_path,
-    const std::string& het_mode = "");
+class PnfColumnWriter {
+public:
+    /// Arguments as for write_pnf(); only feature_labels.size() is kept.
+    PnfColumnWriter(const std::filesystem::path& output,
+                    const std::vector<std::string>& seq_ids,
+                    const std::vector<std::string>& feature_labels,
+                    const std::string& source_path,
+                    const std::string& het_mode = "");
+
+    /// Adds the next feature column: one value per sequence, in seq_ids order.
+    void add(const std::vector<float>& column);
+
+    /// Writes the buffered columns and closes the file.
+    /// @throws std::runtime_error unless every feature column was added
+    void finish();
+
+private:
+    void flush();
+
+    std::filesystem::path output_;
+    std::ofstream out_;
+    uint64_t data_offset_ = 0;
+    size_t num_seqs_ = 0;
+    size_t num_features_ = 0;
+    size_t block_ = 1;          ///< columns per flush
+    size_t added_ = 0;          ///< columns added so far
+    size_t buffered_ = 0;       ///< of those, columns not yet written
+    std::vector<float> buf_;    ///< buf_[s * block_ + k]: sequence s, buffered column k
+};
 
 /**
  * @brief Read PNF metadata without loading float data.
