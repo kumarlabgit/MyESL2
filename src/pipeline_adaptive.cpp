@@ -149,7 +149,6 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
 {
     process_log::Section plog(enc_opts.output_dir / "process_log.txt", "adaptive_train");
     plog.param("max_mem_bytes",    enc_opts.max_mem)
-        .param("method",           train_opts.method.empty() ? std::string("sg_lasso_logisticr") : train_opts.method)
         .param("adaptive_l1_spec", train_opts.adaptive_l1_spec)
         .param("adaptive_l2_spec", train_opts.adaptive_l2_spec);
 
@@ -173,6 +172,17 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
 
     if (ordered.empty())
         throw std::runtime_error("adaptive_sparsification: no genes with cached PFF found");
+
+    // The method the combos rank genes with: the run's own, or with --method
+    // none sg_lasso_logisticr. That one cannot use an overlapping list (a line
+    // of several genes, or a gene on several lines), so there its overlap
+    // counterpart ol_sg_lasso_logisticr ranks them.
+    const bool overlapping = layout.references > ordered.size()
+        || std::any_of(layout.lines.begin(), layout.lines.end(),
+                       [](const auto& line) { return line.size() > 1; });
+    const std::string combo_method = !train_opts.method.empty() ? train_opts.method
+        : overlapping ? "ol_sg_lasso_logisticr" : "sg_lasso_logisticr";
+    plog.param("method", combo_method);
 
     // ----------------------------------------------------------------
     // 3c. Chunk the list so each combo (two chunks) fits in max_mem
@@ -204,14 +214,12 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
     // at most as many groups as there.
     const double expansion = std::max(1.0, static_cast<double>(layout.references)
                                            / static_cast<double>(std::max<size_t>(1, ordered.size())));
-    mem_run.coef_vectors = memory_model::coef_vectors(train_opts.method, expansion);
+    mem_run.coef_vectors = memory_model::coef_vectors(combo_method, expansion);
     mem_run.nfolds      = enc_opts.nfolds;
     {
-        const std::string method = train_opts.method.empty()
-            ? std::string("sg_lasso_logisticr") : train_opts.method;
-        if (method != "none" && regression::method_uses_field(method)) {
+        if (regression::method_uses_field(combo_method)) {
             mem_run.field_entries = expansion;
-            const std::string m = regression::resolve_method_alias(method);
+            const std::string m = regression::resolve_method_alias(combo_method);
             mem_run.expanded_labels = (m == "ol_sg_lasso_logisticr" || m == "ol_sg_lasso_leastr");
         }
         // Labels are the gene name, then a position and allele ("_123_A", or
@@ -406,6 +414,7 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
             // the encode's extrapolation can overshoot at the boundary.
             EncodeOptions enc_combo = enc_opts;
             enc_combo.output_dir = combo_dir;
+            enc_combo.method = combo_method;
             enc_combo.disable_mc = true;
             enc_combo.shrink_workers_over_budget = true;
             enc_combo.normalize_per_fold = false;   // the exploration grid has no folds
@@ -420,7 +429,7 @@ void adaptive_train(const EncodeOptions& enc_opts, const TrainOptions& train_opt
                 // Train with 3x3 exploration grid
                 TrainOptions train_combo;
                 train_combo.output_dir           = combo_dir;
-                train_combo.method               = train_opts.method.empty() ? "sg_lasso_logisticr" : train_opts.method;
+                train_combo.method               = combo_method;
                 train_combo.precision            = train_opts.precision;
                 train_combo.params               = train_opts.params;
                 train_combo.lambda_grid_specs[0] = train_opts.adaptive_l1_spec;
