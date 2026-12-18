@@ -557,6 +557,34 @@ EncodeResult encode(const EncodeOptions& opts)
                       << (opts.drop_major ? ", drop-major-allele" : "") << ")\n";
         }
 
+        // AIM's dropout: features earlier iterations selected, left out by label
+        // after the allele filter, as the FASTA encoder leaves them out.
+        if (!opts.dropout_labels.empty()) {
+            uint64_t dropped = 0;
+            for (auto& nr : num_results) {
+                if (nr.failed) continue;
+                size_t out = 0;
+                for (size_t j = 0; j < nr.columns.size(); ++j) {
+                    if (opts.dropout_labels.count(nr.stem + "_" + nr.feature_labels[j])) {
+                        ++dropped;
+                        continue;
+                    }
+                    if (out != j) {
+                        nr.columns[out]        = std::move(nr.columns[j]);
+                        nr.feature_labels[out] = std::move(nr.feature_labels[j]);
+                    }
+                    ++out;
+                }
+                nr.columns.resize(out);
+                nr.feature_labels.resize(out);
+                if (nr.columns.empty()) {
+                    nr.failed    = true;
+                    nr.error_msg = "every column was dropped (AIM dropout)";
+                }
+            }
+            std::cout << "  Dropout: " << dropped << " column(s) left out\n";
+        }
+
         uint64_t label_chars = 0;  // of the "{stem}_{feature}" labels train maps
         for (auto& nr : num_results) {
             for (auto& m : nr.missing_sequences) all_missing.push_back(m);

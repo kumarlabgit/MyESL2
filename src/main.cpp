@@ -1391,6 +1391,186 @@ int run_drphylo(int argc, char* argv[]) {
     return 0;
 }
 
+// The value each AIM feature had for each hypothesis species in the iteration's
+// matrix, so the accuracy sweep scores the species as the model saw them. A
+// species missing from the feature's gene stays 0 and contributes nothing, as in
+// evaluate. `labels` are the window's feature labels; `stems_longest_first`
+// names every input file's stem (tabular labels are "{stem}_{feature}", and
+// both parts may contain underscores, so the stem is matched, not split off).
+static std::vector<std::vector<double>> aim_feature_values(
+    const std::vector<std::string>&        labels,
+    const std::vector<std::string>&        hyp_species,
+    const pipeline::PreprocessOptions&     pre_cfg,
+    const std::vector<std::string>&        stems_longest_first,
+    const fs::path&                        iter_dir)
+{
+    const size_t n_feat = labels.size();
+    const size_t n_hyp  = hyp_species.size();
+    std::vector<std::vector<double>> x(n_feat, std::vector<double>(n_hyp, 0.0));
+    std::unordered_map<std::string, size_t> hyp_index;
+    for (size_t h = 0; h < n_hyp; ++h) hyp_index.emplace(hyp_species[h], h);
+    const fs::path cache_dir = pre_cfg.cache_dir;
+
+    if (pre_cfg.datatype == "numeric" || pre_cfg.datatype == "vcf") {
+        // The transform the iteration's model was trained with, by label.
+        std::unordered_map<std::string, std::pair<double, double>> norm;
+        {
+            std::ifstream nf(iter_dir / "feature_normalization.txt");
+            std::string line;
+            while (std::getline(nf, line)) {
+                if (line.empty() || line[0] == '#' || line.rfind("Label\t", 0) == 0) continue;
+                const size_t t1 = line.find('\t');
+                const size_t t2 = t1 == std::string::npos ? t1 : line.find('\t', t1 + 1);
+                if (t2 == std::string::npos) continue;
+                norm[line.substr(0, t1)] = {std::stod(line.substr(t1 + 1, t2 - t1 - 1)),
+                                            std::stod(line.substr(t2 + 1))};
+            }
+        }
+        std::map<std::string, std::vector<std::pair<size_t, std::string>>> by_stem;
+        for (size_t fi = 0; fi < n_feat; ++fi) {
+            const std::string& label = labels[fi];
+            for (const auto& s : stems_longest_first)
+                if (label.size() > s.size() + 1 && label.compare(0, s.size(), s) == 0
+                    && label[s.size()] == '_') {
+                    by_stem[s].push_back({fi, label.substr(s.size() + 1)});
+                    break;
+                }
+        }
+        const std::string ext = pre_cfg.datatype == "vcf" ? ".vnf" : ".pnf";
+        for (const auto& [stem, feats] : by_stem) {
+            const fs::path path = cache_dir / (stem + ext);
+            if (!fs::exists(path)) {
+                std::cerr << "[AIM] Warning: no " << ext << " for " << stem << "; its features score 0\n";
+                continue;
+            }
+            auto meta = numeric::read_pnf_metadata(path);
+            auto data = numeric::read_pnf_data(path, meta);
+            std::unordered_map<std::string, uint32_t> col_of;
+            for (uint32_t j = 0; j < meta.num_features; ++j) col_of.emplace(meta.feature_labels[j], j);
+            for (const auto& [fi, feature] : feats) {
+                auto c = col_of.find(feature);
+                if (c == col_of.end()) continue;
+                float mean = 0.0f, scale = 1.0f;
+                if (auto n = norm.find(labels[fi]); n != norm.end()) {
+                    mean  = static_cast<float>(n->second.first);
+                    scale = static_cast<float>(n->second.second);
+                }
+                for (uint32_t si = 0; si < meta.num_sequences; ++si) {
+                    auto h = hyp_index.find(meta.seq_ids[si]);
+                    if (h != hyp_index.end())
+                        x[fi][h->second] = (data[si][c->second] - mean) / scale;  // as encode normalizes
+                }
+            }
+        }
+        return x;
+    }
+
+    // FASTA: "{stem}_{pos}_{allele}", "{stem}_minor" (--minor-column) and
+    // "{stem}_tminor_{tier}pct" (--tiered-minor-col).
+    static const std::pair<std::string, float> tier_suffixes[] = {
+        {"_tminor_0pct", 0.0f}, {"_tminor_0.1pct", 0.001f},
+        {"_tminor_1pct", 0.01f}, {"_tminor_5pct", 0.05f},
+    };
+    struct Feature { size_t fi; enum { Site, Minor, Tier } kind; uint32_t pos = 0; char allele = 0; float tier = 0; };
+    std::map<std::string, std::vector<Feature>> by_stem;
+    bool any_minor = false, any_tier = false;
+    for (size_t fi = 0; fi < n_feat; ++fi) {
+        const std::string& label = labels[fi];
+        if (label.size() > 6 && label.compare(label.size() - 6, 6, "_minor") == 0) {
+            by_stem[label.substr(0, label.size() - 6)].push_back({fi, Feature::Minor});
+            any_minor = true;
+            continue;
+        }
+        bool tiered = false;
+        for (const auto& [suffix, threshold] : tier_suffixes)
+            if (label.size() > suffix.size()
+                && label.compare(label.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                by_stem[label.substr(0, label.size() - suffix.size())]
+                    .push_back({fi, Feature::Tier, 0, 0, threshold});
+                tiered = any_tier = true;
+                break;
+            }
+        if (tiered) continue;
+        const size_t us2 = label.rfind('_');
+        if (us2 == std::string::npos || us2 == 0 || us2 + 1 >= label.size()) continue;
+        const size_t us1 = label.rfind('_', us2 - 1);
+        if (us1 == std::string::npos) continue;
+        const std::string pos = label.substr(us1 + 1, us2 - us1 - 1);
+        if (pos.empty() || !std::all_of(pos.begin(), pos.end(), [](char c) { return c >= '0' && c <= '9'; }))
+            continue;
+        by_stem[label.substr(0, us1)].push_back(
+            {fi, Feature::Site, static_cast<uint32_t>(std::stoul(pos)), label[us2 + 1]});
+    }
+
+    // Each gene's minor alleles (pos, allele, frequency), from the files encode
+    // wrote beside the iteration's model.
+    std::map<std::string, std::vector<std::tuple<uint32_t, char, float>>> minor_of, tier_of;
+    if (any_minor) {
+        std::ifstream mf(iter_dir / "minor_alleles.txt");
+        std::string line;
+        while (std::getline(mf, line)) {
+            const size_t us2 = line.rfind('_');
+            if (us2 == std::string::npos || us2 == 0 || us2 + 1 >= line.size()) continue;
+            const size_t us1 = line.rfind('_', us2 - 1);
+            if (us1 == std::string::npos) continue;
+            minor_of[line.substr(0, us1)].push_back(
+                {static_cast<uint32_t>(std::stoul(line.substr(us1 + 1, us2 - us1 - 1))), line[us2 + 1], 0.0f});
+        }
+    }
+    if (any_tier) {
+        std::ifstream tf(iter_dir / "tiered_minor_alleles.txt");
+        std::string line;
+        while (std::getline(tf, line)) {
+            std::stringstream ss(line);
+            std::string stem, pos, allele, freq;
+            if (!std::getline(ss, stem, '\t') || !std::getline(ss, pos, '\t')
+                || !std::getline(ss, allele, '\t') || !std::getline(ss, freq, '\t') || allele.empty())
+                continue;
+            tier_of[stem].push_back({static_cast<uint32_t>(std::stoul(pos)), allele[0], std::stof(freq)});
+        }
+    }
+
+    for (const auto& [stem, feats] : by_stem) {
+        const fs::path pff_path = cache_dir / (stem + ".pff");
+        if (!fs::exists(pff_path)) {
+            std::cerr << "[AIM] Warning: no .pff for " << stem << "; its features score 0\n";
+            continue;
+        }
+        const auto meta = fasta::read_pff_metadata(pff_path);
+        const uint32_t S = meta.num_sequences, L = meta.alignment_length;
+        std::vector<char> raw(meta.get_data_size());
+        {
+            std::ifstream pf(pff_path, std::ios::binary);
+            pf.seekg(static_cast<std::streamoff>(meta.data_offset));
+            pf.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+        }
+        const bool col_major = (meta.orientation == pff::Orientation::COLUMN_MAJOR);
+        auto at = [&](uint32_t pos, uint32_t si) {
+            return col_major ? raw[static_cast<size_t>(pos) * S + si] : raw[static_cast<size_t>(si) * L + pos];
+        };
+        static const std::vector<std::tuple<uint32_t, char, float>> none;
+        const auto& minors = minor_of.count(stem) ? minor_of.at(stem) : none;
+        const auto& tiers  = tier_of.count(stem)  ? tier_of.at(stem)  : none;
+        for (uint32_t si = 0; si < S; ++si) {
+            auto h = hyp_index.find(meta.seq_ids[si]);
+            if (h == hyp_index.end()) continue;
+            for (const auto& f : feats) {
+                bool on = false;
+                if (f.kind == Feature::Site) {
+                    on = f.pos < L && at(f.pos, si) == f.allele;
+                } else {
+                    for (const auto& [pos, allele, freq] : (f.kind == Feature::Minor ? minors : tiers)) {
+                        if (pos >= L || (f.kind == Feature::Tier && freq <= f.tier)) continue;
+                        if (at(pos, si) == allele) { on = true; break; }
+                    }
+                }
+                x[f.fi][h->second] = on ? 1.0 : 0.0;
+            }
+        }
+    }
+    return x;
+}
+
 int run_aim(int argc, char* argv[]) {
     if (argc < 5) {
         std::cerr << "Error: aim requires <list.txt> <hypothesis.txt> <output_dir>\n";
@@ -1532,8 +1712,20 @@ int run_aim(int argc, char* argv[]) {
     // Phase 1 conversion (once)
     pipeline::preprocess(pre_opts);
     auto pre_cfg = pipeline::read_preprocess_config(aim_out_dir);
-    fs::path aim_cache_dir = pre_cfg.cache_dir;
-    bool is_numeric = (pre_cfg.datatype == "numeric");
+    // Every input's stem, longest first, for matching tabular labels to genes.
+    std::vector<std::string> stems_longest_first;
+    {
+        std::ifstream lf(aim_out_dir / "aln_list.txt");
+        std::set<std::string> seen;
+        std::string line;
+        while (std::getline(lf, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty() && seen.insert(pipeline_utils::input_stem(line)).second)
+                stems_longest_first.push_back(pipeline_utils::input_stem(line));
+        }
+        std::stable_sort(stems_longest_first.begin(), stems_longest_first.end(),
+            [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+    }
 
     std::vector<std::string>         accumulated_selected;
     std::unordered_set<std::string>  accumulated_set;
@@ -1636,80 +1828,10 @@ int run_aim(int argc, char* argv[]) {
             }
         }
 
-        // Build x_mat[feat_idx][hyp_idx]
-        std::vector<std::vector<double>> x_mat(window, std::vector<double>(N_hyp, 0.0));
-        if (is_numeric) {
-            std::unordered_map<std::string, std::vector<int>> stem_to_feats;
-            for (int fi = 0; fi < window; ++fi) {
-                const auto& label = feature_rank[fi].second;
-                auto us = label.rfind('_');
-                stem_to_feats[(us!=std::string::npos)?label.substr(0,us):label].push_back(fi);
-            }
-            for (auto& [stem, feat_indices] : stem_to_feats) {
-                fs::path pnf_path = aim_cache_dir / (stem + ".pnf");
-                if (!fs::exists(pnf_path)) continue;
-                try {
-                    auto meta = numeric::read_pnf_metadata(pnf_path);
-                    auto data = numeric::read_pnf_data(pnf_path, meta);
-                    std::unordered_map<std::string,int> pnf_to_hyp;
-                    for (uint32_t pi = 0; pi < meta.num_sequences; ++pi)
-                        for (int hi = 0; hi < N_hyp; ++hi)
-                            if (meta.seq_ids[pi] == hyp_species[hi]) { pnf_to_hyp[meta.seq_ids[pi]] = hi; break; }
-                    for (int fi : feat_indices) {
-                        const auto& label = feature_rank[fi].second;
-                        auto us = label.rfind('_');
-                        std::string feat_name = (us!=std::string::npos)?label.substr(us+1):label;
-                        int feat_col = -1;
-                        for (uint32_t j = 0; j < meta.num_features; ++j)
-                            if (meta.feature_labels[j] == feat_name) { feat_col = static_cast<int>(j); break; }
-                        if (feat_col < 0) continue;
-                        for (uint32_t pi = 0; pi < meta.num_sequences; ++pi) {
-                            auto it = pnf_to_hyp.find(meta.seq_ids[pi]);
-                            if (it != pnf_to_hyp.end()) x_mat[fi][it->second] = data[pi][feat_col];
-                        }
-                    }
-                } catch (...) {}
-            }
-        } else {
-            std::unordered_map<std::string, std::vector<int>> stem_to_feats;
-            for (int fi = 0; fi < window; ++fi) {
-                const auto& label = feature_rank[fi].second;
-                auto us2 = label.rfind('_');
-                if (us2==std::string::npos || us2==0) continue;
-                auto us1 = label.rfind('_', us2-1);
-                if (us1==std::string::npos) continue;
-                stem_to_feats[label.substr(0, us1)].push_back(fi);
-            }
-            for (auto& [stem, feat_indices] : stem_to_feats) {
-                fs::path pff_path = aim_cache_dir / (stem + ".pff");
-                if (!fs::exists(pff_path)) continue;
-                try {
-                    auto meta = fasta::read_pff_metadata(pff_path);
-                    std::unordered_map<std::string,int> pff_to_hyp;
-                    for (uint32_t pi = 0; pi < meta.num_sequences; ++pi)
-                        for (int hi = 0; hi < N_hyp; ++hi)
-                            if (meta.seq_ids[pi] == hyp_species[hi]) { pff_to_hyp[meta.seq_ids[pi]] = hi; break; }
-                    std::unordered_map<uint32_t, std::vector<int>> pos_to_feats;
-                    for (int fi : feat_indices) {
-                        const auto& label = feature_rank[fi].second;
-                        auto us2 = label.rfind('_'), us1 = label.rfind('_', us2-1);
-                        pos_to_feats[static_cast<uint32_t>(std::stoul(label.substr(us1+1, us2-us1-1)))].push_back(fi);
-                    }
-                    for (auto& [pos, fis] : pos_to_feats) {
-                        std::string pos_str = fasta::read_pff_position(pff_path, pos);
-                        for (int fi : fis) {
-                            const auto& label = feature_rank[fi].second;
-                            char allele = label[label.rfind('_')+1];
-                            for (uint32_t pi = 0; pi < meta.num_sequences; ++pi) {
-                                auto it = pff_to_hyp.find(meta.seq_ids[pi]);
-                                if (it != pff_to_hyp.end() && pi < pos_str.size())
-                                    x_mat[fi][it->second] = (pos_str[pi] == allele) ? 1.0 : 0.0;
-                            }
-                        }
-                    }
-                } catch (...) {}
-            }
-        }
+        std::vector<std::string> window_labels;
+        for (const auto& f : feature_rank) window_labels.push_back(f.second);
+        const auto x_mat = aim_feature_values(window_labels, hyp_species, pre_cfg,
+                                              stems_longest_first, iter_dir);
 
         // Greedy class-balance reorder
         std::vector<int> pos_feats, neg_feats;
