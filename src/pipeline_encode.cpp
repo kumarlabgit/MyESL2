@@ -96,6 +96,13 @@ EncodeResult encode(const EncodeOptions& opts)
 
     try {
 
+    // An earlier run into this directory may have left a transform that evaluate
+    // would apply to this run's models; this run writes its own if it normalizes.
+    {
+        std::error_code ec;
+        fs::remove(opts.output_dir / "feature_normalization.txt", ec);
+    }
+
     // ----------------------------------------------------------------
     // 4. Read hypothesis file
     // ----------------------------------------------------------------
@@ -180,6 +187,13 @@ EncodeResult encode(const EncodeOptions& opts)
             for (auto& p : g) stem_group_count[pipeline_utils::input_stem(p)]++;
         }
         for (auto& [s, c] : stem_group_count) if (c > 1) { is_overlapping = true; break; }
+    }
+    // Written below by this run when it is overlapping; one an earlier run into
+    // this directory left would describe other inputs.
+    if (!is_overlapping) {
+        std::error_code ec;
+        fs::remove(opts.output_dir / "field.txt", ec);
+        fs::remove(opts.output_dir / "group_indices.txt", ec);
     }
 
     plog.param("genes", (int)all_fasta_paths.size());

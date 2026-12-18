@@ -91,27 +91,15 @@ std::vector<size_t> prune_skipped_lambdas(
 }
 
 // Build an expanded map file for ol_sg_lasso: one line per field position,
-// with label = combined.map[field[j]-1].  Returns the path to expanded.map.
-static fs::path generate_expanded_map(const fs::path& output_dir, const arma::mat& alg_table) {
+// with label = combined.map[field[j]].  Returns the path to expanded.map.
+// Always rebuilt from this run's field: a file left by an earlier run into the
+// same directory may describe other inputs.
+static fs::path generate_expanded_map(const fs::path& output_dir, const arma::mat& alg_table,
+                                      const regression::Field& field) {
     fs::path exp_path = output_dir / "expanded.map";
 
-    // Check if existing expanded.map already has the Group column
-    if (fs::exists(exp_path)) {
-        std::ifstream check(exp_path);
-        std::string header;
-        if (std::getline(check, header) && header.find("Group") != std::string::npos)
-            return exp_path;
-        // Stale 2-column file — regenerate
-    }
-
-    // Load field.txt (1-based indices, one row CSV)
-    fs::path field_path = output_dir / "field.txt";
-    arma::rowvec field;
-    if (!field.load(field_path.string(), arma::csv_ascii))
-        throw std::runtime_error("Failed to load field file: " + field_path.string());
-
     // Build group assignment: expanded position -> group index
-    auto group_of = pipeline_utils::build_group_assignment(alg_table, field.n_cols);
+    auto group_of = pipeline_utils::build_group_assignment(alg_table, field.size());
 
     // Load combined.map lines (skip header)
     std::vector<std::string> map_lines;
@@ -128,9 +116,9 @@ static fs::path generate_expanded_map(const fs::path& output_dir, const arma::ma
     {
         pipeline_utils::AtomicOut ef(exp_path);
         ef << "Position\tLabel\tGroup\n";
-        for (size_t j = 0; j < field.n_cols; ++j) {
-            int phys = static_cast<int>(field(j)) - 1;
-            if (phys >= 0 && phys < (int)map_lines.size())
+        for (size_t j = 0; j < field.size(); ++j) {
+            const int64_t phys = field[j];
+            if (phys >= 0 && phys < static_cast<int64_t>(map_lines.size()))
                 ef << j << '\t' << map_lines[phys].substr(map_lines[phys].find('\t') + 1)
                    << '\t' << group_of[j] << '\n';
             else
@@ -889,31 +877,23 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
         && opts.params.find("field") == opts.params.end()) {
         opts.params["field"] = enc.field_path.string();
     }
-    // ol_sg_lasso on non-overlapping input: generate identity field (1,2,...,n)
-    // so the solver runs correctly. With identity field, output is bit-for-bit
-    // identical to sg_lasso (0+x = x in IEEE 754).
-    if ((method == "ol_sg_lasso_logisticr" || method == "ol_sg_lasso_leastr") && !enc.is_overlapping
-        && opts.params.find("field") == opts.params.end()) {
-        fs::path id_field = output_dir / "field.txt";
-        if (!fs::exists(id_field)) {
-            std::ofstream ff(id_field);
-            for (uint64_t j = 0; j < features.cols(); ++j) {
-                if (j > 0) ff << ',';
-                ff << (j + 1);  // 1-based
-            }
-            ff << '\n';
-        }
-        opts.params["field"] = id_field.string();
-    }
     // Read the field once and share it with every solver call, instead of each
     // call parsing the CSV into its own copy. A missing or unreadable field is
     // left to the solver call, which reports it as before.
     std::optional<regression::Field> field_storage;
+    std::string field_error;
     if (regression::method_uses_field(method)) {
         auto fit = opts.params.find("field");
         if (fit != opts.params.end()) {
             try { field_storage = regression::load_field(fit->second); }
-            catch (const std::exception&) {}
+            catch (const std::exception& e) { field_error = e.what(); }
+        } else if (!enc.is_overlapping) {
+            // Non-overlapping input: every column is its own entry, in order
+            // (0, 1, ..., n-1), and ol_sg_lasso's output is bit-for-bit
+            // sg_lasso's (0+x = x in IEEE 754). Built here, not read from a
+            // field.txt, which an earlier run into this directory may have left.
+            field_storage.emplace(features.cols());
+            std::iota(field_storage->begin(), field_storage->end(), int32_t{0});
         }
     }
     const regression::Field* field = field_storage ? &*field_storage : nullptr;
@@ -927,7 +907,12 @@ TrainResult train(const EncodeResult& enc, const TrainOptions& opts_in) {
     ExpandedLabels expanded_labels;
     std::string    expanded_error;
     if (expanded) {
-        try { expanded_labels = read_expanded_map(generate_expanded_map(output_dir, alg_table)); }
+        if (!field_storage)
+            expanded_error = field_error.empty() ? "This method requires a 'field' parameter" : field_error;
+        else try {
+            expanded_labels = read_expanded_map(
+                generate_expanded_map(output_dir, alg_table, *field_storage));
+        }
         catch (const std::exception& e) { expanded_error = e.what(); }
     }
     auto expanded_map = [&]() -> fs::path {
