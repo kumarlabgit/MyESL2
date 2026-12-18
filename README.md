@@ -164,6 +164,8 @@ With `--tree`, each selected clade becomes a hypothesis of its own: the species 
 - `zscore` — Subtract per-column mean and divide by per-column standard deviation, the standard auto-scaling that brings every column to unit variance
 - `slep` — Subtract per-column mean and divide by `sqrt(sum(x²)/N)` per column (RMS denominator computed on the original column before centering); reproduces the SLEP Matlab package's `opts.nFlag=1` normalization from `mcLeastR.m` / `sgLeastR.m` / `overlapping_LeastR.m`
 
+A sample missing from one input file (absent from a numeric file, or from one of several VCF files) is left out of that file's columns' mean and scale and takes the column mean, 0 after the transform, so those columns add nothing to its prediction, as `evaluate` scores it. Such a VCF run is stored dense.
+
 `slep` is the default for `--datatype numeric` because raw numeric feature columns commonly differ in magnitude by orders of magnitude, and L1/L2 regularization on the un-normalized matrix would implicitly weight large-magnitude columns more heavily; pass `--feature-normalize none` to opt out. For non-numeric datatypes the default is `none` and the flag is rejected if set explicitly (centering a one-hot FASTA matrix would silently corrupt categorical semantics).
 
 Statistics are computed in `double` for numerical stability and applied after class balancing on the exact matrix the solver sees. Zero-scale columns (`|scale| ≤ 1e-10`) have their scale clamped to `1.0`. The transform parameters are persisted to `<output_dir>/feature_normalization.txt` (TSV: `Label`, `Mean`, `Scale`, with a `# mode=<mode>` header), once per run — `evaluate` auto-loads this file and replays the identical transform on new data.

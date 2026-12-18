@@ -11,7 +11,9 @@
 //            opts.nFlag=1 (mcLeastR.m)
 //
 // Fitting is separate from applying because the rows that define the transform
-// are not always all the rows it is applied to.
+// are not always all the rows it is applied to. fm::fit_normalization
+// (feature_matrix.hpp) fits it; a sample missing from a column's file (NaN) is
+// left out of the fit and transforms to 0.
 // ---------------------------------------------------------------------------
 
 #include <armadillo>
@@ -35,50 +37,13 @@ inline void validate_mode(const std::string& mode)
             + mode + "' (expected: none, center, zscore, slep)");
 }
 
-/// Fit the transform on `rows` of X, or on all of X when `rows` is empty. A row
-/// listed twice counts twice, as an up-sampled one does to the solver.
-inline Params fit(const arma::fmat& X, const std::string& mode,
-                  const std::vector<uint32_t>& rows = {})
-{
-    validate_mode(mode);
-    const uint32_t n = rows.empty() ? static_cast<uint32_t>(X.n_rows)
-                                    : static_cast<uint32_t>(rows.size());
-    auto row = [&](uint32_t i) { return rows.empty() ? i : rows[i]; };
-    // A constant column (or, for slep, an all-zero one) is left unscaled.
-    auto safe = [](double s) { return std::abs(s) <= 1e-10 ? 1.0 : s; };
-
-    Params p;
-    p.mean.assign(X.n_cols, 0.0);
-    p.scale.assign(X.n_cols, 1.0);
-    for (arma::uword j = 0; j < X.n_cols; ++j) {
-        double s = 0.0;
-        for (uint32_t i = 0; i < n; ++i) s += X(row(i), j);
-        p.mean[j] = s / static_cast<double>(n);
-
-        if (mode == "center") continue;
-        const double origin = (mode == "zscore") ? p.mean[j] : 0.0;
-        double s2 = 0.0;
-        for (uint32_t i = 0; i < n; ++i) {
-            double d = static_cast<double>(X(row(i), j)) - origin;
-            s2 += d * d;
-        }
-        p.scale[j] = safe(std::sqrt(s2 / static_cast<double>(n)));
-    }
-    return p;
-}
-
-/// One value of column j, transformed.
+/// One value of column j, transformed. NaN marks a sample missing from the
+/// column's input file: it becomes 0, the column mean, so it adds nothing to a
+/// prediction, as evaluate scores a species missing from a file.
 inline float value(float x, const Params& p, uint64_t j)
 {
+    if (std::isnan(x)) return 0.0f;
     return (x - static_cast<float>(p.mean[j])) / static_cast<float>(p.scale[j]);
-}
-
-/// Transform every row of X in place.
-inline void apply(arma::fmat& X, const Params& p)
-{
-    for (arma::uword j = 0; j < X.n_cols; ++j)
-        for (arma::uword i = 0; i < X.n_rows; ++i)
-            X(i, j) = value(X(i, j), p, j);
 }
 
 } // namespace feature_normalize

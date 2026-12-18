@@ -45,7 +45,7 @@ public:
     virtual float value(uint64_t i, uint64_t j) const = 0;
 
     /// Column j for the rows listed (every row when `rows` is empty), in order.
-    /// Feeds feature_normalize::fit, so it must give exactly the cell values.
+    /// Feeds fit_normalization, so it must give exactly the cell values.
     virtual void column(uint64_t j, const std::vector<uint32_t>& rows,
                         std::vector<float>& out) const = 0;
 
@@ -63,15 +63,16 @@ public:
     virtual std::string storage() const = 0;
 };
 
-/// Fit normalization parameters through the interface: the same loop as
-/// feature_normalize::fit over the same values in the same order, so dense and
-/// packed matrices give identical parameters.
+/// Fit the transform (feature_normalize.hpp) on `rows` of X, or on all of X
+/// when `rows` is empty. A row listed twice counts twice, as an up-sampled one
+/// does to the solver. Read through the interface, the same values in the same
+/// order, so dense and packed matrices give identical parameters. A NaN cell (a
+/// sample missing from the column's file) is left out of its column's fit.
 inline feature_normalize::Params fit_normalization(const FeatureMatrix& X, const std::string& mode,
                                                    const std::vector<uint32_t>& rows = {})
 {
     feature_normalize::validate_mode(mode);
-    const uint32_t n = rows.empty() ? static_cast<uint32_t>(X.rows())
-                                    : static_cast<uint32_t>(rows.size());
+    // A constant column (or, for slep, an all-zero one) is left unscaled.
     auto safe = [](double s) { return std::abs(s) <= 1e-10 ? 1.0 : s; };
 
     feature_normalize::Params p;
@@ -81,14 +82,18 @@ inline feature_normalize::Params fit_normalization(const FeatureMatrix& X, const
     for (uint64_t j = 0; j < X.cols(); ++j) {
         X.column(j, rows, col);
         double s = 0.0;
-        for (uint32_t i = 0; i < n; ++i) s += col[i];
+        uint64_t n = 0;
+        for (float v : col)
+            if (!std::isnan(v)) { s += v; ++n; }
+        if (n == 0) continue;  // no sample has the column's file
         p.mean[j] = s / static_cast<double>(n);
 
         if (mode == "center") continue;
         const double origin = (mode == "zscore") ? p.mean[j] : 0.0;
         double s2 = 0.0;
-        for (uint32_t i = 0; i < n; ++i) {
-            double d = static_cast<double>(col[i]) - origin;
+        for (float v : col) {
+            if (std::isnan(v)) continue;
+            double d = static_cast<double>(v) - origin;
             s2 += d * d;
         }
         p.scale[j] = safe(std::sqrt(s2 / static_cast<double>(n)));
@@ -146,7 +151,7 @@ public:
 
     void normalize(const feature_normalize::Params& p) override
     {
-        // Computed in float, as feature_normalize::apply does, so an fp64 matrix
+        // Computed in float, as feature_normalize::value is, so an fp64 matrix
         // holds exactly the values the fp32 path would have converted.
         for (arma::uword j = 0; j < m_.n_cols; ++j)
             for (arma::uword i = 0; i < m_.n_rows; ++i)

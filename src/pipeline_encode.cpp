@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <random>
 #include <atomic>
+#include <limits>
 
 namespace pipeline {
 
@@ -351,6 +352,7 @@ EncodeResult encode(const EncodeOptions& opts)
             std::vector<std::string> feature_labels;
             std::vector<std::vector<float>> columns; // columns[j][i]: feat j, hyp-seq i
             std::vector<std::string> missing_sequences;
+            std::vector<uint32_t>    missing_rows;   // their rows, for normalization
             bool failed = false;
             std::string error_msg;
         };
@@ -407,8 +409,10 @@ EncodeResult encode(const EncodeOptions& opts)
                             auto it = id_to_row.find(hyp_seq_names[i]);
                             if (it != id_to_row.end())
                                 seq_mapping[i] = static_cast<int>(it->second);
-                            else
+                            else {
                                 nr.missing_sequences.push_back(hyp_seq_names[i]);
+                                nr.missing_rows.push_back(i);
+                            }
                         }
 
                         uint32_t F = meta.num_features;
@@ -563,11 +567,24 @@ EncodeResult encode(const EncodeOptions& opts)
         }
         if (total_cols > 0)
             mem_run.label_length = static_cast<double>(label_chars) / static_cast<double>(total_cols);
+        // Normalized, a sample missing from a file must stay apart from a raw 0
+        // until the transform is fitted: it is left out of the fit and becomes the
+        // column mean (0 after the transform), adding nothing to a prediction, as
+        // in evaluate. Its cells hold NaN until then (feature_normalize::value).
+        const bool mark_missing = opts.feature_normalize != "none"
+            && std::any_of(num_results.begin(), num_results.end(), [](const NumericResult& nr) {
+                   return !nr.failed && !nr.missing_rows.empty();
+               });
+        if (mark_missing && is_vcf && opts.matrix_storage == "packed")
+            throw std::runtime_error(
+                "--matrix-storage packed: some samples are missing from some VCF files, and "
+                "with --feature-normalize they must stay apart from genotype 0, which packed "
+                "storage cannot hold. Use --matrix-storage dense.");
         // Packing needs every genotype value in one table of at most four, 0
         // included: 0, 0.5 and 1 for diploid dosage, 0 and 1 for the other het
         // modes, thirds for triploid dosage.
         std::optional<std::array<float, 4>> vcf_table;
-        if (is_vcf && opts.matrix_storage != "dense") {
+        if (is_vcf && opts.matrix_storage != "dense" && !mark_missing) {
             auto collect_values = [&]() {
                 std::vector<float> distinct{0.0f};
                 for (auto& nr : num_results) {
@@ -637,6 +654,10 @@ EncodeResult encode(const EncodeOptions& opts)
                 for (size_t j = 0; j < ncols; ++j)
                     for (uint32_t si = 0; si < N; ++si)
                         features(si, col_offset + j) = nr.columns[j][si];
+                if (mark_missing)
+                    for (uint32_t si : nr.missing_rows)
+                        for (size_t j = 0; j < ncols; ++j)
+                            features(si, col_offset + j) = std::numeric_limits<float>::quiet_NaN();
                 { decltype(nr.columns) tmp; tmp.swap(nr.columns); } // free after copy
                 col_offset += ncols;
             }
